@@ -8,7 +8,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use tokio::sync::Semaphore;
 
 const BAD: Failure = Failure(Status::BAD_REQUEST);
@@ -35,21 +35,13 @@ pub fn audit(db: &Connection, actor: &str, action: &str, target: &str, detail: &
 pub struct Access {
     pub login: String,
     pub role: &'static str,
-    pub write: bool,
-    full: bool,
-    limited: HashSet<String>,
+    pub teams: BTreeMap<String, bool>,
+    pub limited: HashSet<String>,
 }
 
 impl Access {
-    pub fn sees(&self, id: &str) -> bool {
-        self.full || self.limited.contains(id)
-    }
     pub fn history(&self) -> bool {
-        self.full && self.role != "psina"
-    }
-    pub fn info(&self) -> Value {
-        json!({"login":self.login,"role":self.role,"write":self.write,
-               "full":self.full,"history":self.history()})
+        matches!(self.role, "owner" | "member")
     }
 }
 
@@ -64,21 +56,17 @@ impl Identity {
         let mut a = Access {
             login: String::new(),
             role: "member",
-            write: false,
-            full: false,
+            teams: BTreeMap::new(),
             limited: HashSet::new(),
         };
         match self {
             Self::Owner => {
                 a.login = "owner".into();
                 a.role = "owner";
-                a.full = true;
-                a.write = true;
             }
             Self::Psina => {
                 a.login = "psina".into();
                 a.role = "psina";
-                a.full = true;
             }
             Self::Local(token) => {
                 let (login,kind):(String,String)=db.query_row("SELECT a.login,a.kind FROM sessions s JOIN accounts a ON a.login=s.login
@@ -95,14 +83,13 @@ impl Identity {
                         .query_map([&a.login], |r| r.get(0))?
                         .collect::<rusqlite::Result<_>>()?;
                 } else {
-                    let (read, write): (bool, bool) = db.query_row(
-                        "SELECT count(*)>0, count(*) FILTER(WHERE permission='editor')>0
-                        FROM memberships m JOIN teams t ON t.name=m.team WHERE m.login=?",
-                        [&a.login],
-                        |r| Ok((r.get(0)?, r.get(1)?)),
-                    )?;
-                    a.full = read;
-                    a.write = write;
+                    a.teams = db
+                        .prepare(
+                            "SELECT t.name,t.permission='editor' FROM memberships m
+                        JOIN teams t ON t.name=m.team WHERE m.login=?",
+                        )?
+                        .query_map([&a.login], |r| Ok((r.get(0)?, r.get(1)?)))?
+                        .collect::<rusqlite::Result<_>>()?;
                 }
             }
         }
@@ -351,6 +338,9 @@ impl Command {
             } => {
                 if !(1..=86400).contains(&seconds) {
                     return Err(BAD);
+                }
+                if !crate::library::Tree::load(db)?.active(&page) {
+                    return Err(CONFLICT);
                 }
                 let until: i64 = db.query_row("SELECT unixepoch()+?", [seconds], |r| r.get(0))?;
                 let count=db.execute("INSERT INTO grants(login,page,revision,until)

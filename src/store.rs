@@ -15,6 +15,9 @@ pub struct Edit {
     pub title: String,
     pub body: String,
     pub base_revision: i64,
+    pub space_id: Option<String>,
+    pub parent_id: Option<String>,
+    pub stamp: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -127,6 +130,9 @@ mod tests {
             title: "A".into(),
             body: body.into(),
             base_revision,
+            space_id: None,
+            parent_id: None,
+            stamp: None,
         };
         let tx = db.transaction()?;
         assert!(save(&tx, "a".into(), edit(0, "first"))?.is_some());

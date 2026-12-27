@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 mod access;
+mod library;
 mod psina;
 mod store;
 
@@ -125,22 +126,14 @@ async fn list(
     axum::extract::Query(filter): axum::extract::Query<Filter>,
 ) -> Api<Json<Value>> {
     app.authorized(&h, move |db, a| {
-        let mut data = a.info();
         let needle = filter.q.unwrap_or_default().to_lowercase();
-        let pages: Vec<_> = store::list(db)?
-            .into_iter()
-            .filter(|p| a.sees(&p.id) && p.title.to_lowercase().contains(&needle))
-            .collect();
-        data["pages"] = json!(pages);
-        Ok(Json(data))
+        Ok(Json(library::Tree::load(db)?.listing(db, &a, &needle)?))
     })
     .await
 }
 async fn read(State(app): Ctx, h: HeaderMap, Path(id): Path<String>) -> Api<Json<store::Page>> {
     app.authorized(&h, move |db, a| {
-        if !a.sees(&id) {
-            return Err(Status::NOT_FOUND.into());
-        }
+        library::Tree::load(db)?.check(&a, &id, false, false)?;
         let page = store::read(db, &id)?.ok_or(Status::NOT_FOUND)?;
         if a.role == "operator" {
             access::audit(db, &a.login, "read", &id, &page.revision.to_string())?
@@ -156,9 +149,7 @@ async fn history(
     Path(id): Path<String>,
 ) -> Api<Json<Vec<store::Entry>>> {
     app.authorized(&h, move |db, a| {
-        if !a.history() {
-            return Err(Status::NOT_FOUND.into());
-        }
+        library::Tree::load(db)?.check(&a, &id, false, true)?;
         let rows = store::history(db, &id)?;
         if rows.is_empty() {
             return Err(Status::NOT_FOUND.into());
@@ -173,9 +164,7 @@ async fn version(
     Path((id, rev)): Path<(String, i64)>,
 ) -> Api<Json<store::Page>> {
     app.authorized(&h, move |db, a| {
-        if !a.history() {
-            return Err(Status::NOT_FOUND.into());
-        }
+        library::Tree::load(db)?.check(&a, &id, false, true)?;
         Ok(Json(
             store::version(db, &id, rev)?.ok_or(Status::NOT_FOUND)?,
         ))
@@ -184,9 +173,7 @@ async fn version(
 }
 async fn export(State(app): Ctx, h: HeaderMap, Path(id): Path<String>) -> Api<Response> {
     app.authorized(&h, move |db, a| {
-        if !a.history() {
-            return Err(Status::NOT_FOUND.into());
-        }
+        library::Tree::load(db)?.check(&a, &id, false, true)?;
         let p = store::read(db, &id)?.ok_or(Status::NOT_FOUND)?;
         Ok((
             [
@@ -219,7 +206,13 @@ async fn save(
     edit: store::Edit,
 ) -> Api<Json<store::Page>> {
     app.authorized(&h, move |db, a| {
-        if !a.write {
+        let tree = library::Tree::load(db)?;
+        if let Some(key) = &id {
+            tree.check(&a, key, true, false)?;
+            if edit.parent_id.is_some() || edit.space_id.is_some() {
+                return Err(Status::BAD_REQUEST.into());
+            }
+        } else if matches!(a.role, "psina" | "operator") {
             return Err(Status::FORBIDDEN.into());
         }
         if edit.title.trim().is_empty()
@@ -229,7 +222,20 @@ async fn save(
         {
             return Err(Status::BAD_REQUEST.into());
         }
-        let p = store::save(db, id.unwrap_or_else(psina::random), edit)?.ok_or(Status::CONFLICT)?;
+        let space = edit.space_id.as_deref().unwrap_or("main");
+        let key = match id {
+            Some(key) => {
+                tree.check_stamp(Some(&key), space, edit.stamp.as_deref())?;
+                key
+            }
+            None => {
+                let key = psina::random();
+                tree.attach(db, &a, &key, space, edit.parent_id.as_deref())?;
+                tree.check_stamp(None, space, edit.stamp.as_deref())?;
+                key
+            }
+        };
+        let p = store::save(db, key, edit)?.ok_or(Status::CONFLICT)?;
         access::audit(db, &a.login, "publish", &p.id, &p.revision.to_string())?;
         Ok(Json(p))
     })
@@ -338,8 +344,11 @@ async fn main() -> Result<()> {
         _ => None,
     };
     let db = rusqlite::Connection::open(o.db)?;
+    let schema_version: i64 = db.pragma_query_value(None, "user_version", |row| row.get(0))?;
+    anyhow::ensure!(schema_version <= 3, "Unsupported database version");
     store::init(&db)?;
     access::init(&db).map_err(|_| anyhow::anyhow!("Cannot initialise local accounts"))?;
+    db.execute_batch(include_str!("library.sql"))?;
     let dummy =
         access::dummy().map_err(|_| anyhow::anyhow!("Cannot initialise password hashing"))?;
     let enabled = provider.is_some();
@@ -375,6 +384,7 @@ async fn main() -> Result<()> {
             "/healthz",
             get(move || async move { Json(json!({"ready":true,"psina":enabled})) }),
         )
+        .route("/api/v1/tree", post(library::change))
         .route("/api/v1/pages", get(list).post(create))
         .route("/api/v1/pages/{id}", get(read).merge(put(update)))
         .route("/api/v1/pages/{id}/history", get(history))

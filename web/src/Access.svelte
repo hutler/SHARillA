@@ -1,5 +1,6 @@
 <script lang="ts">
-  type Entry={id:string,title:string,revision:number}
+  import type {Space,Entry} from './library'
+  import {trail} from './library'
   type User={login:string,kind:'member'|'operator',enabled:boolean}
   type Admin={
     users:User[]
@@ -8,16 +9,22 @@
     grants:{login:string,page:string,revision:number,until:number}[]
     audit:{at:number,actor:string,action:string,target:string,detail:string}[]
   }
-  let {pages,api,close}:{pages:Entry[],api:(path:string,method?:string,data?:object)=>Promise<any>,close:()=>void}=$props()
+  let {pages,spaces,api,close}:{pages:Entry[],spaces:Space[],api:(path:string,method?:string,data?:object)=>Promise<any>,close:()=>void}=$props()
   const path='/api/v1/admin'
   let data=$state<Admin>(), busy=$state(false), message=$state(''),error=$state('')
   let tab=$state('Люди'), name=$state(''),password=$state(''),kind=$state('member')
   let team=$state(''),permission=$state('reader'),selectedTeam=$state(''),member=$state('')
   let operator=$state(''), doc=$state(''), minutes=$state(15), reset=$state(''),replacement=$state('')
+  let index=$derived(new Map(pages.map(e=>[e.id,e])))
+  function pathName(p:Entry){
+    return [spaces.find(s=>s.id===p.space_id)?.title,...trail(index,p.id).map(t=>t.title)].join(' / ')
+  }
   let entry=$derived(pages.find(p=>p.id===doc))
   let members=$derived(data?.users.filter(u=>u.kind==='member'&&u.enabled)??[])
   let operators=$derived(data?.users.filter(u=>u.kind==='operator'&&u.enabled)??[])
-  const verbs:Record<string,string>={account:'Новый пользователь',group:'Новая группа',join:'Добавление в группу',
+  const verbs:Record<string,string>={
+    create_space:'Новое пространство',settings:'Настройки пространства',policy:'Доступ к странице',
+    move:'Перенос раздела',archive:'В архив',restore:'Восстановление',account:'Новый пользователь',group:'Новая группа',join:'Добавление в группу',
     leave:'Исключение из группы',grant:'Временный доступ',revoke:'Отзыв доступа',read:'Чтение оператором',
     publish:'Публикация',password:'Смена пароля',enable:'Разблокировка',disable:'Блокировка'}
   function when(time:number){return new Date(time*1000).toLocaleString('ru-RU')}
@@ -70,7 +77,7 @@
         {/if}
       {:else}<p>Локальных пользователей пока нет.</p>{/each}
     {:else if tab==='Группы'}
-      <p>Права группы действуют на все страницы этой базы. Если участник состоит в нескольких группах, достаточно одной с правом редактирования.</p>
+      <p>Задайте права группы здесь, а её доступ к материалам — в настройках пространства и страниц. Для редактирования нужна группа, допущенная на всём пути к странице.</p>
       <form onsubmit={e=>{e.preventDefault();void send({action:'group',name:team,permission},'Группа создана')}}>
         <label>Название группы<input required maxlength="64" bind:value={team}/></label>
         <label>Права<select bind:value={permission}><option value="reader">Чтение</option><option value="editor">Редактирование</option></select></label>
@@ -94,7 +101,7 @@
       {#if operators.length&&pages.length}
         <form onsubmit={e=>{e.preventDefault();if(entry)void send({action:'grant',login:operator,page:doc,revision:entry.revision,seconds:minutes*60},'Доступ выдан')}}>
           <label>Оператор<select required bind:value={operator}><option value="">Выберите логин</option>{#each operators as u}<option value={u.login}>{u.login}</option>{/each}</select></label>
-          <label>Страница<select required bind:value={doc}><option value="">Выберите страницу</option>{#each pages as p}<option value={p.id}>{p.title} · v{p.revision}</option>{/each}</select></label>
+          <label>Страница<select required bind:value={doc}><option value="">Выберите страницу</option>{#each pages as p}<option value={p.id}>{pathName(p)} · v{p.revision}</option>{/each}</select></label>
           <label>Минуты<input type="number" min="1" max="1440" step="1" required bind:value={minutes}/></label>
           <button class="primary" disabled={busy}>Выдать доступ</button>
         </form>

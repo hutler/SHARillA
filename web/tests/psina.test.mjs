@@ -61,6 +61,23 @@ test('PSina · manifest, browser MFA, read-only, global logout and offline owner
           assert.equal((await fetch(url+'/'+old.pages[0].id+'/'+suffix,{headers:keyHeaders(reader)})).status,404)
         }
         assert.equal((await fetch(app.url+'/api/v1/admin',{headers:keyHeaders(reader)})).status,403)
+        stage='M03 space and parent restrictions'
+        const create=async(path,data)=>{
+          const res=await fetch(app.url+'/api/v1/'+path,{method:'POST',
+            headers:{...keyHeaders(),'Content-Type':'application/json'},body:JSON.stringify(data)})
+          assert.equal(res.status,200)
+          return res.json()
+        }
+        const {space_id}=await create('tree',{action:'create_space',title:'Закрыто'})
+        const hidden=await create('pages',{space_id,title:'Секрет',body:'Внутренний текст',base_revision:0})
+        const child=await create('pages',{parent_id:old.pages[0].id,title:'Детали',body:'Данные',base_revision:0})
+        const contents=async()=>await (await fetch(url,{headers:keyHeaders(reader)})).json()
+        assert.equal((await contents()).pages.length,2)
+        await create('tree',{action:'policy',id:old.pages[0].id,stamp:old.spaces[0].stamp,rule:{groups:null,psina:false}})
+        assert.deepEqual((await contents()).pages,[])
+        for(const entry of [hidden,child,old.pages[0]]){
+          assert.equal((await fetch(url+'/'+entry.id,{headers:keyHeaders(reader)})).status,404)
+        }
         stage='logout'
         await page.goto(base+'/account')
         page.once('dialog',d=>d.accept())

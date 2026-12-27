@@ -28,7 +28,7 @@ pub struct Data {
     parent_id: Option<String>,
     section_id: Option<String>,
     space_id: String,
-    base_revision: i64,
+    pub base_revision: i64,
     stamp: String,
     title: String,
     body: String,

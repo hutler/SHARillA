@@ -3,5 +3,5 @@ import {svelte} from '@sveltejs/vite-plugin-svelte'
 
 export default defineConfig({
   plugins:[svelte()],
-  build:{rolldownOptions:{output:{entryFileNames:'app.js',assetFileNames:'app.[ext]'}}}
+  build:{rolldownOptions:{output:{entryFileNames:'app.js',assetFileNames:asset=>asset.names[0]?.endsWith('.mjs')?'[name].[ext]':'app.[ext]'}}}
 })

@@ -48,7 +48,7 @@ jobs:
           cargo build --locked --quiet
           cargo test --locked --quiet
           cargo clippy --locked --all-targets --quiet -- -D warnings
-          node --test --test-concurrency=1 web/tests/local.test.mjs web/tests/access.test.mjs web/tests/members.test.mjs web/tests/tree.test.mjs web/tests/navigation.test.mjs web/tests/search.test.mjs web/tests/document.test.mjs web/tests/drafts.test.mjs web/tests/editor.test.mjs
+          node --test --test-concurrency=1 web/tests/local.test.mjs web/tests/access.test.mjs web/tests/members.test.mjs web/tests/tree.test.mjs web/tests/navigation.test.mjs web/tests/search.test.mjs web/tests/document.test.mjs web/tests/drafts.test.mjs web/tests/editor.test.mjs web/tests/files.test.mjs
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
         with:
           repository: hutler/PSina

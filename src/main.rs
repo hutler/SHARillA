@@ -48,6 +48,18 @@ struct Options {
     no_page_cards: bool,
     #[arg(long)]
     files: Option<std::path::PathBuf>,
+    /// Maximum bytes per upload (legacy image route is also limited to 5 MiB).
+    #[arg(long, default_value_t=16_777_216, value_parser=clap::value_parser!(u64).range(1..=67_108_864))]
+    file_limit: u64,
+    /// Logical quota including retained versions and drafts.
+    #[arg(long, default_value_t=1_073_741_824, value_parser=clap::value_parser!(i64).range(1..))]
+    file_quota: i64,
+    /// Trusted, read-only local catalog. Disabled by default.
+    #[arg(long)]
+    file_catalog: Option<std::path::PathBuf>,
+    /// Verify the local files in an offline restored database and exit.
+    #[arg(long,conflicts_with_all=["migrate_to_postgres","generate_key"])]
+    verify_files: bool,
 }
 
 struct App {
@@ -57,6 +69,7 @@ struct App {
     provider: Option<psina::Provider>,
     page_cards: bool,
     files: std::path::PathBuf,
+    policy: images::Policy,
 }
 type Shared = Arc<App>;
 #[derive(Debug)]
@@ -377,6 +390,29 @@ async fn main() -> Result<()> {
         println!("Migration verified. Use --postgres to select PostgreSQL.");
         return Ok(());
     }
+    let files = o.files.unwrap_or_else(|| {
+        if o.postgres || o.db == ":memory:" {
+            "sharilla.files".into()
+        } else {
+            format!("{}.files", o.db).into()
+        }
+    });
+    if o.verify_files {
+        let count = tokio::task::spawn_blocking(move || {
+            let db = if o.postgres {
+                db::Connection::postgres()?
+            } else {
+                db::Connection::SQLite(rusqlite::Connection::open_with_flags(
+                    o.db,
+                    rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+                )?)
+            };
+            images::verify(&db, &files)
+        })
+        .await??;
+        println!("Verified {count} local attachment versions.");
+        return Ok(());
+    }
     let owner = std::env::var("SHARILLA_OWNER_KEY").unwrap_or_default();
     ensure!(
         owner.len() == 43
@@ -397,21 +433,19 @@ async fn main() -> Result<()> {
         )?),
         _ => None,
     };
-    let files = o.files.unwrap_or_else(|| {
-        if o.postgres || o.db == ":memory:" {
-            "sharilla.files".into()
-        } else {
-            format!("{}.files", o.db).into()
-        }
-    });
+    let root = files.clone();
     let db = tokio::task::spawn_blocking(move || {
-        if o.postgres {
+        let mut db = if o.postgres {
             storage::postgres()
         } else {
             storage::sqlite(&o.db)
-        }
+        }?;
+        images::prepare(&mut db, &root)?;
+        anyhow::Ok(db)
     })
     .await??;
+
+    let limit = o.file_limit as usize;
     let dummy =
         access::dummy().map_err(|_| anyhow::anyhow!("Cannot initialise password hashing"))?;
     let enabled = provider.is_some();
@@ -420,6 +454,11 @@ async fn main() -> Result<()> {
         page_cards,
         store: Mutex::new(db),
         files,
+        policy: images::Policy {
+            limit,
+            quota: o.file_quota,
+            catalog: o.file_catalog,
+        },
         owner,
         dummy,
         provider,
@@ -428,6 +467,24 @@ async fn main() -> Result<()> {
     let app = Router::new()
         .route("/", get(index))
         .route("/callback", get(index))
+        .route(
+            "/pdf.mjs",
+            get(|| async {
+                (
+                    [(header::CONTENT_TYPE, "text/javascript")],
+                    include_str!("../web/dist/pdf.mjs"),
+                )
+            }),
+        )
+        .route(
+            "/pdf.worker.mjs",
+            get(|| async {
+                (
+                    [(header::CONTENT_TYPE, "text/javascript")],
+                    include_str!("../web/dist/pdf.worker.mjs"),
+                )
+            }),
+        )
         .route(
             "/app.js",
             get(|| async {
@@ -460,10 +517,17 @@ async fn main() -> Result<()> {
         .route("/api/v1/drafts/{id}/publish", post(drafts::publish))
         .route(
             "/api/v1/drafts/{id}/images",
-            post(images::upload).layer(DefaultBodyLimit::max(5 * 1024 * 1024)),
+            post(images::upload).layer(DefaultBodyLimit::max(limit.min(5 * 1024 * 1024))),
         )
         .route("/api/v1/drafts/{id}/images/{image}", get(images::draft))
         .route("/api/v1/pages/{id}/images/{image}", get(images::published))
+        .route(
+            "/api/v1/drafts/{id}/files",
+            post(images::upload_file).layer(DefaultBodyLimit::max(limit)),
+        )
+        .route("/api/v1/drafts/{id}/references", post(images::reference))
+        .route("/api/v1/drafts/{id}/files/{image}", get(images::draft))
+        .route("/api/v1/pages/{id}/files/{image}", get(images::published))
         .route("/api/v1/search", get(search::find))
         .route("/api/v1/pages/{id}/backlinks", get(search::backlinks))
         .route("/api/v1/tree", post(library::change))

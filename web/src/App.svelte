@@ -1,5 +1,6 @@
 <script lang="ts">
   import {onMount,tick} from 'svelte'
+  import Attachments from './Attachments.svelte'
   import Editor from './Editor.svelte'
   import Drafts from './Drafts.svelte'
   import {pictures,type DraftData,type Draft} from './editing'
@@ -67,12 +68,12 @@
     if(res.status===429)throw Error('Слишком много попыток. Попробуйте позже.')
     if(res.status===400&&path.startsWith('/api/v1/search'))throw Error('Введите до 12 слов и 256 символов.')
     if(res.status===400&&path.includes('/sections/'))throw Error('Сохраните один заголовок и текст до следующего заголовка. Для изменения структуры откройте всю страницу.')
-    if(res.status===413&&file)throw Error('До 20 изображений на черновик, не более 5 МиБ каждое.')
-    if(res.status===415&&file)throw Error('Файл не распознан как PNG, JPEG или WebP.')
+    if(res.status===413&&file)throw Error('Превышен размер файла, квота или лимит 20 загрузок на черновик.')
+    if(res.status===415&&file)throw Error('Поддерживаются PNG, JPEG, WebP, PDF, ZIP и текст UTF-8.')
     if(res.status===404)throw Error('Страница недоступна.')
     if(res.status===409)throw Error('Страница уже изменилась. Скопируйте свой текст и откройте последнюю версию.')
     if(!res.ok)throw Error(res.status===413?'Текст слишком большой. Ограничение запроса — 1 МБ.':'Запрос отклонён. Проверьте настройки и доступность службы.')
-    if(res.headers.get('content-type')?.startsWith('image/'))return res.blob()
+    if(res.headers.get('content-disposition')==='attachment'||res.headers.get('content-type')?.startsWith('image/'))return res.blob()
     return res.status===204?null:res.json()
   }
   async function run(fn:()=>Promise<void>){
@@ -420,6 +421,7 @@
           <Outline {page} {historyOpen} {busy} write={!!item?.write}
             copy={part=>run(()=>copyLink(part))} edit={part=>begin(false,false,part)}/>
           <article use:pictures={{api,path:endpoint+'/'+page.id,content:page.body,revision:historyOpen?page.revision:undefined}}>{@html render(page.body,index,cards,page.sections)}</article>
+          <Attachments {api} path={endpoint+'/'+page.id} content={page.body} revision={historyOpen?page.revision:undefined}/>
           {#if !historyOpen}
             {#key visibility}
               <Results target={page.id} {api} {visit} disabled={busy}/>

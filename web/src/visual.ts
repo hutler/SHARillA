@@ -81,7 +81,9 @@ export class VisualEditor{
         el.ondrop=e=>e.preventDefault()
       }
       const pic=row.querySelector<HTMLImageElement>('img[data-key]')
-      if(pic&&/^!\[[^\]]*\]\(sharilla-image:[\w-]+\)$/.test(s.source)){
+      if(row.querySelector('.attachment-mark')){
+        row.append(button('Изменить Markdown',()=>this.opts.toSource(s.start,s.end)))
+      }else if(pic&&/^!\[[^\]]*\]\(sharilla-image:[\w-]+\)$/.test(s.source)){
         const caption=document.createElement('input')
         caption.setAttribute('aria-label','Описание изображения')
         caption.value=pic.alt

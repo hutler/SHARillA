@@ -4,6 +4,7 @@ import type {Entry,Section} from './library'
 export const md=new MarkdownIt({html:false})
 md.renderer.rules.image=(tokens,i)=>{
   const token=tokens[i],url=String(token.attrGet('src')??'')
+  if(/^sharilla-file:[A-Za-z0-9_-]{43}$/.test(url))return '<span class="attachment-mark" contenteditable="false">▤ '+md.utils.escapeHtml(token.content||'Вложение')+'</span>'
   const key=url.match(/^sharilla-image:([A-Za-z0-9_-]{43})$/)?.[1]
   const alt=md.utils.escapeHtml(token.content)
   if(!key)return md.utils.escapeHtml('!['+token.content+']('+url+')')

@@ -29,7 +29,7 @@ test('PSina · manifest, browser MFA, read-only, global logout and offline owner
       const cert=readFileSync(join(db.root,'tls','cert.pem'))
       const spki=createHash('sha256').update(new X509Certificate(cert).publicKey.export({format:'der',type:'spki'})).digest('base64')
       stage='start SHARillA'
-      const app=await launch(':memory:','--issuer',base,'--client',client_id,'--ca',caFile,'--reader',principal_id)
+      const app=await launch(':memory:','--files',join(db.root,'attachment-test'),'--issuer',base,'--client',client_id,'--ca',caFile,'--reader',principal_id)
       let browser
       try{
         const url=app.url+'/api/v1/pages'
@@ -93,22 +93,40 @@ test('PSina · manifest, browser MFA, read-only, global logout and offline owner
         assert.equal((await contents()).pages.length,2)
         const search=async()=>await (await fetch(app.url+'/api/v1/search?q='+encodeURIComponent('Дан'),{headers:keyHeaders(reader)})).json()
         assert.equal((await search()).results[0].id,child.id)
+        stage='M07 check current attachment rights'
+        const work=await create('drafts',{page_id:child.id,space_id:'main',base_revision:1,stamp:old.spaces[0].stamp,title:child.title,body:child.body})
+        const attachment=await (await fetch(drafts+'/'+work.id+'/files?name=example.txt',{
+          method:'POST',headers:keyHeaders(),body:'Data'})).json()
+        const body=child.body+'\n\n![Вложение](sharilla-file:'+attachment.id+')'
+        const saved=await fetch(drafts+'/'+work.id+'?version=1',{method:'PUT',headers:{...keyHeaders(),'Content-Type':'application/json'},
+          body:JSON.stringify({page_id:child.id,space_id:'main',base_revision:1,stamp:old.spaces[0].stamp,title:child.title,body})})
+        assert.equal(saved.status,200)
+        await create('drafts/'+work.id+'/publish',{version:2})
+        const file=url+'/'+child.id+'/files/'+attachment.id
+        assert.equal(await (await fetch(file,options)).text(),'Data')
+        assert.equal((await fetch(file+'?revision=2',options)).status,404)
         await create('tree',{action:'policy',id:old.pages[0].id,stamp:old.spaces[0].stamp,rule:{groups:null,psina:false}})
+        assert.equal((await fetch(file,options)).status,404)
         assert.deepEqual((await contents()).pages,[])
         assert.equal((await fetch(section,options)).status,404)
         assert.deepEqual(await search(),{total:0,results:[],suggestions:[]})
         for(const entry of [hidden,child,old.pages[0]]){
           assert.equal((await fetch(url+'/'+entry.id,{headers:keyHeaders(reader)})).status,404)
         }
+        const current=await (await fetch(url,{headers:keyHeaders()})).json()
+        await create('tree',{action:'policy',id:old.pages[0].id,stamp:current.spaces.find(s=>s.id==='main').stamp,rule:{groups:null,psina:true}})
+        assert.equal((await fetch(file,options)).status,200)
         stage='logout'
         await page.goto(base+'/account')
         page.once('dialog',d=>d.accept())
         await page.locator('#logout-all').click()
         await page.locator('#guest').waitFor()
         stage='deny old URL'
+        assert.equal((await fetch(file,options)).status,401)
         assert.equal((await fetch(url+'/'+old.pages[0].id,{headers:keyHeaders(reader)})).status,401)
         stage='offline owner'
         await shutdown()
+        assert.equal(await (await fetch(file,{headers:keyHeaders()})).text(),'Data')
         assert.equal((await publish()).status,200)
         assert.equal((await fetch(app.url+'/auth/psina/start',{method:'POST'})).status,502)
       }finally{

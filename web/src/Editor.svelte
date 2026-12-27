@@ -5,6 +5,7 @@
   import {blocks,highlight,spliceSource,position,eol,pictures} from './editing'
   import {render,sectionSource} from './markdown'
   import {VisualEditor} from './visual'
+  import Attachments from './Attachments.svelte'
   import Difference from './Difference.svelte'
   import './editor.css'
 
@@ -32,6 +33,7 @@
   let mode=$state<'Markdown'|'Визуальный'|'Рядом'>('Markdown')
   const modes=['Визуальный','Markdown','Рядом'] as const
   let source=$state<HTMLTextAreaElement>(),overlay=$state<HTMLPreElement>(),viewer=$state<HTMLElement>(),files:HTMLInputElement
+  let replacing='',catalog=$state(false),object=$state('')
   let visual:VisualEditor|undefined
   let target=$state('')
   const endpoint='/api/v1/drafts'
@@ -183,12 +185,12 @@
   const commands=[
     ['bold','Жирный','B'],['italic','Курсив','I'],['strikeThrough','Зачёркнутый','S'],
     ['heading','Заголовок','H₂'],['list','Список','☷'],['task','Задача','☑'],
-    ['code','Код','<>'],['link','Ссылка','↗'],['table','Таблица','▦'],['image','Изображение','▧']
+    ['code','Код','<>'],['link','Ссылка','↗'],['table','Таблица','▦'],['image','Изображение','▧'],['file','Прикрепить файл','⊕']
   ]
   function command(cmd:string){
     menu=false
     if(cmd==='link'){link=!link;picker=false;return}
-    if(cmd==='image'){files.click();return}
+    if(cmd==='image'||cmd==='file'){selectFile('',cmd==='image');return}
     if(cmd==='card'){picker=true;link=false;return}
     if(visual?.format(cmd))return
     const wraps:Record<string,[string,string]>={bold:['**','**'],italic:['*','*'],strikeThrough:['~~','~~'],code:['`','`'],heading:['## ',''],list:['- ',''],task:['- [ ] ','']}
@@ -201,21 +203,39 @@
     if(!visual?.format('link',value))void insert('Ссылка',['[',']('+value+')'])
     link=false;problem=''
   }
-  async function upload(file?:File){
-    if(!file||locked||uploading)return
-    if(!['image/png','image/jpeg','image/webp'].includes(file.type)||file.size>5242880){
-      problem='Поддерживаются PNG, JPEG и WebP размером до 5 МиБ.';return
-    }
+  function selectFile(previous='',images=false){
+    replacing=previous
+    files.accept=images?'image/png,image/jpeg,image/webp':'.pdf,.zip,.txt,.md,.csv,.json,.png,.jpg,.jpeg,.webp'
+    files.click()
+  }
+  async function upload(file?:File,previous='',reference=''){
+    if((!file&&!reference)||locked||uploading)return
     uploading=true;problem=''
     try{
       await flush(true)
-      const image=await api(endpoint+'/'+id+'/images','POST',file)
-      const label=file.name.replace(/[\[\]\\\r\n]/g,' ')||'Изображение'
+      const path=endpoint+'/'+id
+      const query=new URLSearchParams({name:file?.name||'attachment'})
+      if(previous)query.set('previous',previous)
+      const value=reference?await api(path+'/references','POST',{object:reference}):await api(path+'/files?'+query,'POST',file)
+      const image=!reference&&value.mime.startsWith('image/')
+      const label=(reference?'Вложение':value.name).replace(/[\[\]\\\r\n]/g,' ')
+      const mark='!['+label+'](sharilla-'+(image?'image':'file')+':'+value.id+')'
       if(active){
-        await insert('\n\n!['+label+'](sharilla-image:'+image.id+')\n\n')
+        if(previous){
+          const pattern=new RegExp('!\\[[^\\]\\n]*\\]\\(sharilla-(?:image|file):'+previous+'\\)','g')
+          let updated=body
+          for(const span of blocks(body).reverse()){
+            if(span.kind==='fence'||span.kind==='code_block')continue
+            const text=span.source.replaceAll(pattern,()=>mark)
+            if(text!==span.source)updated=updated.slice(0,span.start)+text+updated.slice(span.end)
+          }
+          if(updated===body)throw Error('Исходная ссылка изменилась. Проверьте Markdown.')
+          change(updated)
+        }else await insert('\n\n'+mark+'\n\n')
+        catalog=false;object=''
         await flush()
       }
-    }catch(e){problem=err(e)}finally{uploading=false}
+    }catch(e){problem=reference?'Источник отключён или файл недоступен.':err(e)}finally{uploading=false}
   }
   function paste(e:ClipboardEvent){
     const file=e.clipboardData?.files[0]
@@ -223,7 +243,7 @@
   }
   function hotkey(e:KeyboardEvent){
     if(e.isComposing||!container?.contains(e.target as Node))return
-    if(e.key==='Escape'){if(menu||picker||link||outline)menu=picker=link=outline=false;else wide=false;return}
+    if(e.key==='Escape'){if(menu||picker||link||outline||catalog)menu=picker=link=outline=catalog=false;else wide=false;return}
     if(locked)return
     const el=e.target as HTMLElement
     if(e.key==='/'&&!e.ctrlKey&&!e.metaKey&&(
@@ -292,7 +312,7 @@
   {/if}
   <div class="editor-frame" inert={locked}>
     <input type="file" accept="image/png,image/jpeg,image/webp" hidden bind:this={files}
-      onchange={e=>{void upload(e.currentTarget.files?.[0]);e.currentTarget.value=''}}/>
+      onchange={e=>{void upload(e.currentTarget.files?.[0],replacing);e.currentTarget.value=''}}/>
     {#if review}
       <Difference {before} {after}/>
     {:else if preview}
@@ -313,8 +333,16 @@
             <button onmousedown={e=>e.preventDefault()} onclick={()=>command(cmd[0])}>{cmd[1]}</button>
           {/each}
           {#if cards}<button onclick={()=>command('card')}>Карточка страницы</button>{/if}
+          <button onclick={()=>{menu=false;catalog=!catalog}}>Из каталога</button>
           <button onclick={()=>insert('/')}>Вставить /</button>
         </div>
+      {/if}
+      {#if catalog}
+        <form class="inline-tools" onsubmit={e=>{e.preventDefault();void upload(undefined,'',object.trim())}}>
+          <input aria-label="ID объекта каталога" placeholder="ID объекта подключённого каталога" bind:value={object}/>
+          <button disabled={!object.trim()||uploading}>Прикрепить ссылку</button>
+          <button type="button" onclick={()=>catalog=false}>Закрыть</button>
+        </form>
       {/if}
       {#if picker}
         <div class="inline-tools">
@@ -348,6 +376,8 @@
       {/if}
     {/if}
   </div>
+  <Attachments {api} {path} content={body} revision={imageSource.revision} base={originalText}
+    replace={locked||uploading||review||preview?undefined:(key)=>selectFile(key)}/>
   <div class="bar editor-footer">
     <span>Ctrl+S · в черновик</span>
     <div class="tools">

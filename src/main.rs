@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 mod access;
 mod db;
+mod document;
 mod library;
 mod psina;
 mod search;
@@ -41,6 +42,8 @@ struct Options {
     ca: Option<String>,
     #[arg(long)]
     generate_key: bool,
+    #[arg(long)]
+    no_page_cards: bool,
 }
 
 struct App {
@@ -48,6 +51,7 @@ struct App {
     owner: String,
     dummy: String,
     provider: Option<psina::Provider>,
+    page_cards: bool,
 }
 type Shared = Arc<App>;
 #[derive(Debug)]
@@ -138,14 +142,14 @@ async fn list(
     })
     .await
 }
-async fn read(State(app): Ctx, h: HeaderMap, Path(id): Path<String>) -> Api<Json<store::Page>> {
+async fn read(State(app): Ctx, h: HeaderMap, Path(id): Path<String>) -> Api<Json<document::View>> {
     app.authorized(&h, move |db, a| {
         library::Tree::load(db)?.check(&a, &id, false, false)?;
         let page = store::read(db, &id)?.ok_or(Status::NOT_FOUND)?;
         if a.role == "operator" {
             access::audit(db, &a.login, "read", &id, &page.revision.to_string())?
         }
-        Ok(Json(page))
+        Ok(Json(document::view(db, page)?))
     })
     .await
 }
@@ -169,25 +173,46 @@ async fn version(
     State(app): Ctx,
     h: HeaderMap,
     Path((id, rev)): Path<(String, i64)>,
-) -> Api<Json<store::Page>> {
+) -> Api<Json<document::View>> {
     app.authorized(&h, move |db, a| {
         library::Tree::load(db)?.check(&a, &id, false, true)?;
-        Ok(Json(
-            store::version(db, &id, rev)?.ok_or(Status::NOT_FOUND)?,
-        ))
+        let page = store::version(db, &id, rev)?.ok_or(Status::NOT_FOUND)?;
+        Ok(Json(document::view(db, page)?))
     })
     .await
 }
-async fn export(State(app): Ctx, h: HeaderMap, Path(id): Path<String>) -> Api<Response> {
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Export {
+    portable: Option<bool>,
+    revision: Option<i64>,
+}
+async fn export(
+    State(app): Ctx,
+    h: HeaderMap,
+    Path(id): Path<String>,
+    axum::extract::Query(q): axum::extract::Query<Export>,
+) -> Api<Response> {
+    let expand = app.page_cards && q.portable.unwrap_or(false);
     app.authorized(&h, move |db, a| {
-        library::Tree::load(db)?.check(&a, &id, false, true)?;
-        let p = store::read(db, &id)?.ok_or(Status::NOT_FOUND)?;
+        let tree = library::Tree::load(db)?;
+        tree.check(&a, &id, false, true)?;
+        let p = match q.revision {
+            Some(rev) => store::version(db, &id, rev)?,
+            None => store::read(db, &id)?,
+        }
+        .ok_or(Status::NOT_FOUND)?;
+        let body = if expand {
+            document::portable(db, &a, &tree, &p.body)?
+        } else {
+            p.body
+        };
         Ok((
             [
                 (header::CONTENT_TYPE, "text/markdown; charset=utf-8"),
                 (header::CONTENT_DISPOSITION, "attachment; filename=page.md"),
             ],
-            p.body,
+            body,
         )
             .into_response())
     })
@@ -216,7 +241,7 @@ async fn save(
     h: HeaderMap,
     id: Option<String>,
     edit: store::Edit,
-) -> Api<Json<store::Page>> {
+) -> Api<Json<document::View>> {
     app.authorized(&h, move |db, a| {
         let tree = library::Tree::load(db)?;
         if let Some(key) = &id {
@@ -250,9 +275,7 @@ async fn save(
             }
         };
         let p = store::save(db, key, edit)?.ok_or(Status::CONFLICT)?;
-        search::index(db, &p)?;
-        access::audit(db, &a.login, "publish", &p.id, &p.revision.to_string())?;
-        Ok(Json(p))
+        document::publish(db, &a, p)
     })
     .await
 }
@@ -261,14 +284,14 @@ async fn update(
     h: HeaderMap,
     Path(id): Path<String>,
     Json(edit): Json<store::Edit>,
-) -> Api<Json<store::Page>> {
+) -> Api<Json<document::View>> {
     save(app, h, Some(id), edit).await
 }
 async fn create(
     State(app): Ctx,
     h: HeaderMap,
     Json(edit): Json<store::Edit>,
-) -> Api<Json<store::Page>> {
+) -> Api<Json<document::View>> {
     save(app, h, None, edit).await
 }
 
@@ -374,7 +397,9 @@ async fn main() -> Result<()> {
     let dummy =
         access::dummy().map_err(|_| anyhow::anyhow!("Cannot initialise password hashing"))?;
     let enabled = provider.is_some();
+    let page_cards = !o.no_page_cards;
     let state = Arc::new(App {
+        page_cards,
         store: Mutex::new(db),
         owner,
         dummy,
@@ -404,13 +429,23 @@ async fn main() -> Result<()> {
         )
         .route(
             "/healthz",
-            get(move || async move { Json(json!({"ready":true,"psina":enabled})) }),
+            get(move || async move {
+                Json(json!({"ready":true,"psina":enabled,"page_cards":page_cards}))
+            }),
         )
         .route("/api/v1/search", get(search::find))
         .route("/api/v1/pages/{id}/backlinks", get(search::backlinks))
         .route("/api/v1/tree", post(library::change))
         .route("/api/v1/pages", get(list).post(create))
         .route("/api/v1/pages/{id}", get(read).merge(put(update)))
+        .route(
+            "/api/v1/pages/{id}/sections/{sid}",
+            get(document::read_section).patch(document::patch),
+        )
+        .route(
+            "/api/v1/pages/{id}/revisions/{rev}/restore",
+            post(document::restore),
+        )
         .route("/api/v1/pages/{id}/history", get(history))
         .route("/api/v1/pages/{id}/revisions/{rev}", get(version))
         .route("/api/v1/pages/{id}/export", get(export))

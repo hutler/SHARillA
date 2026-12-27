@@ -70,13 +70,27 @@ test('PSina · manifest, browser MFA, read-only, global logout and offline owner
         }
         const {space_id}=await create('tree',{action:'create_space',title:'Закрыто'})
         const hidden=await create('pages',{space_id,title:'Секрет',body:'Внутренний текст',base_revision:0})
-        const child=await create('pages',{parent_id:old.pages[0].id,title:'Детали',body:'Данные',base_revision:0})
+        const child=await create('pages',{parent_id:old.pages[0].id,title:'Детали',body:'## Данные\nТекст',base_revision:0})
+        stage='M05 current section without revision history, editing or export'
+        const section=url+'/'+child.id+'/sections/'+child.sections[0].id
+        const options={headers:keyHeaders(reader)}
+        assert.equal((await (await fetch(section,options)).json()).body,'## Данные\nТекст')
+        assert.equal((await fetch(section+'?revision=1',options)).status,404)
+        for(const [method,path,data] of [
+          ['PATCH',section,{base_revision:1,body:'## Нельзя'}],
+          ['POST',url+'/'+child.id+'/revisions/1/restore',{base_revision:1}]
+        ]){
+          assert.equal((await fetch(path,{method,headers:{...keyHeaders(reader),'Content-Type':'application/json'},
+            body:JSON.stringify(data)})).status,404)
+        }
+        assert.equal((await fetch(url+'/'+child.id+'/export?portable=true',options)).status,404)
         const contents=async()=>await (await fetch(url,{headers:keyHeaders(reader)})).json()
         assert.equal((await contents()).pages.length,2)
         const search=async()=>await (await fetch(app.url+'/api/v1/search?q='+encodeURIComponent('Дан'),{headers:keyHeaders(reader)})).json()
         assert.equal((await search()).results[0].id,child.id)
         await create('tree',{action:'policy',id:old.pages[0].id,stamp:old.spaces[0].stamp,rule:{groups:null,psina:false}})
         assert.deepEqual((await contents()).pages,[])
+        assert.equal((await fetch(section,options)).status,404)
         assert.deepEqual(await search(),{total:0,results:[],suggestions:[]})
         for(const entry of [hidden,child,old.pages[0]]){
           assert.equal((await fetch(url+'/'+entry.id,{headers:keyHeaders(reader)})).status,404)

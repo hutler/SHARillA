@@ -1,12 +1,13 @@
 //! One inverted index for both backends. It holds no authorization decisions.
 //! Rank, count, snippets and suggestions are computed only over readable pages.
+use crate::document;
 use crate::{Api, Ctx, Status, db::Connection, library::Tree, store};
 use axum::{
     Json,
     extract::{Path, Query, State},
     http::HeaderMap,
 };
-use pulldown_cmark::{Event, Parser, Tag};
+use pulldown_cmark::{Event, Tag};
 use rusqlite::params;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -31,19 +32,21 @@ fn words(text: &str) -> impl Iterator<Item = String> + '_ {
 fn document(markdown: &str) -> (String, BTreeSet<String>) {
     let mut links = BTreeSet::new();
     let mut plain = String::new();
-    for event in Parser::new(markdown) {
+    let cards = document::cards(markdown);
+    links.extend(cards.iter().map(|(_, id)| id.clone()));
+    let mut ranges = cards.iter().peekable();
+    for (event, span) in document::markdown(markdown).into_offset_iter() {
+        while ranges.peek().is_some_and(|(r, _)| r.end <= span.start) {
+            ranges.next();
+        }
+        if ranges.peek().is_some_and(|(r, _)| r.contains(&span.start)) {
+            plain.push(' ');
+            continue;
+        }
         match event {
             Event::Text(s) | Event::Code(s) => plain.push_str(&s),
             Event::Start(Tag::Link { dest_url, .. }) => {
-                if let Some(id) = dest_url
-                    .strip_prefix("#/page/")
-                    .or_else(|| dest_url.strip_prefix("/#/page/"))
-                    && !id.is_empty()
-                    && id.len() <= 128
-                    && id
-                        .bytes()
-                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_'))
-                {
+                if let Some(id) = document::page_link(&dest_url) {
                     links.insert(id.to_owned());
                 }
             }
@@ -64,6 +67,10 @@ pub fn install(db: &Connection) -> anyhow::Result<()> {
         CREATE INDEX search_by_page ON search_terms(page);
         CREATE TABLE page_links(source TEXT NOT NULL,target TEXT NOT NULL,PRIMARY KEY(source,target));
         CREATE INDEX links_by_target ON page_links(target);"))?;
+    rebuild(db)
+}
+
+pub fn rebuild(db: &Connection) -> anyhow::Result<()> {
     for entry in store::list(db)? {
         if let Some(p) = store::read(db, &entry.id)? {
             index(db, &p)?;

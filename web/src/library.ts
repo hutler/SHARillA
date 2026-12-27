@@ -9,7 +9,8 @@ export type Entry = {
   policy?:Rule|null
   effective?:Rule
 }
-export type Page = Pick<Entry,'id'|'title'|'revision'> & {body:string}
+export type Section = {id:string,title:string,line:number,level:number,start:number,end:number}
+export type Page = Pick<Entry,'id'|'title'|'revision'> & {body:string,sections:Section[]}
 export type Space = {
   id:string
   title:string

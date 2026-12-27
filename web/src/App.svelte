@@ -1,13 +1,18 @@
 <script lang="ts">
-  import {onMount} from 'svelte'
+  import {onMount,tick} from 'svelte'
   import Results from './Results.svelte'
   import Access from './Access.svelte'
-  import MarkdownIt from 'markdown-it'
-  const md = new MarkdownIt({html:false}).disable('image')
+  import {address,parseAddress,render,sectionSource} from './markdown'
+  import type {Section} from './library'
+  import Difference from './Difference.svelte'
+  import Outline from './Outline.svelte'
+  let cards=$state(false),section=$state<Section>(),baseline=$state<Page|null>(null)
+  let diff=$state(false),original=$state(''),compareStamp=$state('')
   import type {Library,Entry,Page,Mode} from './library'
   import {trail} from './library'
   import TreeSettings from './TreeSettings.svelte'
-  let copied=$state(false)
+  let copied=$state('')
+  let copyTimer:ReturnType<typeof setTimeout>
   let lib=$state<Library|null>(null), selected=$state(''), mode=$state<Mode|null>(null)
   let parent=$state(''), editStamp=$state(''), collapsed=$state<string[]>([])
   let pages=$state<Entry[]>([]), page=$state<Page|null>(null)
@@ -25,7 +30,7 @@
     }
     return map
   })
-  let requested:string|undefined=location.hash.match(/^#\/page\/([\w-]+)$/)?.[1]
+  let requested:string|undefined=location.hash||undefined
   let key=$state(''), secret=$state(''), error=$state(''), search=$state('')
   let write=$state(false), enabled=$state(false), signed=$state(false), busy=$state(false)
   let edit=$state(false), preview=$state(false), title=$state(''), body=$state('')
@@ -37,6 +42,7 @@
   const endpoint='/api/v1/pages'
 
   function clear(){
+    baseline=null;section=undefined;original='';diff=false;copied=''
     role='';display='';full=false;canHistory=false;panel=false;versions=[];historyOpen=false;login='';diagnostics=null
     selected='';lib=null;mode=null;parent='';editStamp='';collapsed=[];requested=undefined;history.replaceState(null,'','/')
     signed=false; key=''; secret=''; pages=[]; page=null; edit=false; body=''; title=''; search=''; write=false
@@ -52,6 +58,7 @@
     if(res.status===409&&path==='/api/v1/admin')throw Error('Проверьте уникальность имени и актуальность выбранной ревизии.')
     if(res.status===429)throw Error('Слишком много попыток. Попробуйте позже.')
     if(res.status===400&&path.startsWith('/api/v1/search'))throw Error('Введите до 12 слов и 256 символов.')
+    if(res.status===400&&path.includes('/sections/'))throw Error('Сохраните один заголовок и текст до следующего заголовка. Для изменения структуры откройте всю страницу.')
     if(res.status===404)throw Error('Страница недоступна.')
     if(res.status===409)throw Error('Страница уже изменилась. Скопируйте свой текст и откройте последнюю версию.')
     if(!res.ok)throw Error(res.status===413?'Текст слишком большой. Ограничение запроса — 1 МБ.':'Запрос отклонён. Проверьте настройки и доступность службы.')
@@ -69,8 +76,9 @@
     display=role==='owner'?'Локальный владелец':role==='psina'?'PSina · Чтение':
       data.login+' · '+(role==='operator'?'Оператор':write?'Редактирование':full?'Чтение':'Участник')
   }
-  async function open(id?:string){
-    copied=false
+  async function open(id?:string,revision?:number,anchor?:string){
+    baseline=null;section=undefined;original='';body='';title='';diff=false
+    copied=''
     page=null;versions=[];historyOpen=false;panel=false;mode=null
     if(id){
       const entry=index.get(id)
@@ -78,9 +86,16 @@
       selected=entry.space_id
       const ancestors=trail(index,entry.parent_id).map(t=>t.id)
       collapsed=collapsed.filter(p=>!ancestors.includes(p))
-      page=await api(endpoint+'/'+id)
+      page=await api(endpoint+'/'+id+(revision?'/revisions/'+revision:''))
+      if(revision)await showHistory()
     }
-    history.replaceState(null,'',id?'#/page/'+id:'/')
+    history.replaceState(null,'',id?address(id,revision,anchor):'/')
+    if(anchor){
+      await tick()
+      const heading=document.getElementById('section-'+anchor)
+      if(!heading)throw Error('Раздел недоступен в этой ревизии.')
+      heading.scrollIntoView({block:'start'})
+    }
   }
   function visit(id:string){
     void run(async()=>{
@@ -93,7 +108,8 @@
     showList(await api(endpoint))
     const wanted=requested;requested=undefined
     if(role==='operator')diagnostics=await api('/api/v1/diagnostics')
-    if(wanted){await open(wanted);return}
+    const route=parseAddress(wanted??'')
+    if(route){await open(route.id,route.revision,route.section);return}
     await open(id&&index.has(id)?id:current[0]?.id)
   }
   async function choose(spaceId?:string,id?:string){
@@ -130,18 +146,20 @@
     key=local?(await api('/auth/local','POST',{login,password:value})).session:value.trim()
     await load()
   }
-  async function copyLink(){
+  async function copyLink(part?:Section,card=false){
     if(!page)return
-    const label=page.title.replace(/[\\[\]!`*_<>~]/g,char=>'\\'+char).replace(/[\r\n]/g,' ')
+    const label=(part?.title||page.title).replace(/[\\[\]!`*_<>~]/g,char=>'\\'+char).replace(/[\r\n]/g,' ')
     try{
-      await navigator.clipboard.writeText('['+label+'](#/page/'+page.id+')')
-      copied=true
-      setTimeout(()=>copied=false,2500)
+      const href=address(page.id,historyOpen?page.revision:undefined,part?.id)
+      await navigator.clipboard.writeText(card?'~~~sharilla-page\n'+page.id+'\n~~~':'['+label+']('+href+')')
+      copied=card?'card':'link'
+      clearTimeout(copyTimer)
+      copyTimer=setTimeout(()=>copied='',2500)
     }catch{throw Error('Браузер запретил копирование. Скопируйте адрес страницы из адресной строки.')}
   }
   async function exportPage(){
     if(!page)return
-    const r=await fetch(endpoint+'/'+page.id+'/export',{headers:{Authorization:'Bearer '+key}})
+    const r=await fetch(endpoint+'/'+page.id+'/export?portable=true&revision='+page.revision,{headers:{Authorization:'Bearer '+key}})
     if(!r.ok){await refresh();throw Error('Экспорт недоступен.')}
     const a=document.createElement('a')
     a.href=URL.createObjectURL(await r.blob());a.download='page-'+page.id+'.md'
@@ -151,6 +169,18 @@
     if(!page)return
     versions=await api(endpoint+'/'+page.id+'/history')
     historyOpen=true
+    history.replaceState(null,'',address(page.id,page.revision))
+  }
+  async function compare(){
+    if(!page)return
+    compareStamp=space?.stamp??''
+    baseline=await api(endpoint+'/'+page.id)
+  }
+  async function restore(){
+    if(!baseline||!page)return
+    const saved=await api(endpoint+'/'+page.id+'/revisions/'+page.revision+'/restore','POST',{
+      base_revision:baseline.revision,stamp:compareStamp})
+    await load(saved.id)
   }
   async function viaPsina(){
     const attempt=await api('/auth/psina/start','POST')
@@ -163,7 +193,8 @@
     const callback=location.pathname==='/callback'
     const params=new URLSearchParams(location.search)
     if(callback)history.replaceState(null,'','/')
-    enabled=(await api('/healthz')).psina
+    const health=await api('/healthz')
+    enabled=health.psina;cards=health.page_cards
     if(callback){
       requested=sessionStorage.getItem('requested')??undefined
       sessionStorage.removeItem('requested')
@@ -174,19 +205,27 @@
       await load()
     }
   }
-  function begin(create=false,child=false){
+  function begin(create=false,child=false,part?:Section){
+    section=part;diff=false;baseline=null
     panel=false;mode=null;parent=child?page?.id??'':''
     editStamp=space?.stamp??''
     versions=[];historyOpen=false
     if(create)page=null
-    title=page?.title??'';body=page?.body??'';preview=false;edit=true;error=''
+    original=page&&part?sectionSource(page.body,part):page?.body??''
+    title=page?.title??'';body=original;preview=false;edit=true;error=''
   }
   async function save(){
-    const saved=await api(page?endpoint+'/'+page.id:endpoint,page?'PUT':'POST',{
+    const saved=section&&page?await api(endpoint+'/'+page.id+'/sections/'+section.id,'PATCH',{
+      body,base_revision:page.revision,stamp:editStamp
+    }):await api(page?endpoint+'/'+page.id:endpoint,page?'PUT':'POST',{
       title,body,base_revision:page?.revision??0,stamp:editStamp,
       ...(page?{}:{space_id:selected,parent_id:parent||null})})
-    edit=false;search='';parent=''
-    await load(saved.id)
+    const anchor=section?.id
+    edit=false;search='';parent='';section=undefined;original='';body=''
+    if(anchor){
+      showList(await api(endpoint))
+      await open(saved.id,undefined,anchor)
+    }else await load(saved.id)
   }
   onMount(()=>{
     void run(boot)
@@ -197,13 +236,16 @@
       }
     },5000)
     function follow(){
-      const id=location.hash.match(/^#\/page\/([\w-]+)$/)?.[1]
-      if(!signed){requested=id;return}
+      const route=parseAddress(location.hash)
+      if(!signed){requested=location.hash;return}
       if(busy||edit){history.replaceState(null,'',page?'#/page/'+page.id:'/');return}
-      if(id)void run(async()=>{showList(await api(endpoint));await open(id)})
+      if(route)void run(async()=>{
+        showList(await api(endpoint))
+        await open(route.id,route.revision,route.section)
+      })
     }
     window.addEventListener('hashchange',follow)
-    return ()=>{clearInterval(timer);window.removeEventListener('hashchange',follow)}
+    return ()=>{clearTimeout(copyTimer);clearInterval(timer);window.removeEventListener('hashchange',follow)}
   })
 </script>
 {#snippet brand()}
@@ -303,9 +345,21 @@
           <Access {pages} spaces={lib?.spaces??[]} {api} close={()=>run(async()=>{panel=false;await load(page?.id)})}/>
         {:else if edit}
           <p class="crumb">{space?.title} / {parent?index.get(parent)?.title:page?'Правка':'Новая страница'}</p>
-          <div class="bar"><span>Markdown</span><button onclick={()=>preview=!preview}>{preview?'К тексту':'Предпросмотр'}</button></div>
-          <input class="title" placeholder="Название страницы" aria-label="Название страницы" maxlength="180" bind:value={title}/>
-          {#if preview}<article>{@html md.render(body)}</article>
+          <div class="bar">
+            <span>{section?'Раздел · '+section.title:'Markdown'}</span>
+            <div class="tools">
+              {#if page}<button class:current={diff} onclick={()=>{diff=!diff;preview=false}}>Изменения</button>{/if}
+              <button onclick={()=>{preview=!preview;diff=false}}>{preview?'К тексту':'Предпросмотр'}</button>
+            </div>
+          </div>
+          {#if section}
+            <p class="caption">Редактируется заголовок и текст до следующего заголовка. Остальная часть страницы сохранится без изменений.</p>
+          {:else}
+            <input class="title" placeholder="Название страницы" aria-label="Название страницы" maxlength="180" bind:value={title}/>
+          {/if}
+          {#if diff&&page}
+            <Difference before={(section?'':page.title+'\n\n')+original} after={(section?'':title+'\n\n')+body}/>
+          {:else if preview}<article>{@html render(body,index,cards)}</article>
           {:else}<textarea bind:value={body} placeholder="Начните писать…" aria-label="Текст страницы"></textarea>{/if}
           <div class="bar"><button disabled={busy} onclick={()=>run(async()=>{edit=false;await load(page?.id)})}>Отмена</button>
           <button class="primary" disabled={!title.trim()||busy} onclick={()=>run(save)}>Сохранить</button></div>
@@ -320,29 +374,46 @@
           <div class="tools">
           {#if canHistory}
             <button disabled={busy} onclick={()=>run(showHistory)}>История</button>
-            {#if !historyOpen}<button disabled={busy} onclick={()=>run(exportPage)}>Скачать .md</button>{/if}
+            <button disabled={busy} onclick={()=>run(exportPage)}>Скачать .md</button>
           {/if}
           {#if item?.write&&!historyOpen}<button disabled={busy} onclick={()=>begin()}>Редактировать</button>{/if}</div></div>
           {#if historyOpen}
             <div class="versions">
               <div class="bar">История страницы<button disabled={busy} onclick={()=>run(()=>open(page?.id))}>К текущей версии</button></div>
               {#each versions as v}
-                <button class:current={v.revision===page.revision} disabled={busy} onclick={()=>run(async()=>{page=await api(endpoint+'/'+v.id+'/revisions/'+v.revision)})}>v{v.revision} · {v.title}</button>
+                <button class:current={v.revision===page.revision} disabled={busy} onclick={()=>run(()=>open(v.id,v.revision))}>v{v.revision} · {v.title}</button>
               {/each}
             </div>
           {/if}
-          {#if !historyOpen&&(item?.write||space?.manage)}
-            <div class="page-actions">
-              <button disabled={busy} onclick={()=>run(copyLink)}>{copied?'Ссылка скопирована':'Скопировать Markdown-ссылку'}</button>
+          <div class="page-actions">
+            <button disabled={busy} onclick={()=>run(copyLink)}>{copied==='link'?'Ссылка скопирована':historyOpen?'Ссылка на ревизию':'Скопировать Markdown-ссылку'}</button>
+            {#if historyOpen}
+              {#if page.revision!==item?.revision}
+                <button disabled={busy} onclick={()=>run(compare)}>Сравнить с текущей</button>
+              {/if}
+            {:else}
+              {#if cards}<button disabled={busy} onclick={()=>run(()=>copyLink(undefined,true))}>{copied==='card'?'Карточка скопирована':'Копировать карточку'}</button>{/if}
               {#if item?.write}<button disabled={busy} onclick={()=>begin(true,true)}>＋ Дочерняя страница</button>{/if}
               {#if space?.manage}
                 <button disabled={busy} onclick={()=>run(()=>settings('page'))}>Доступ к странице</button>
                 <button disabled={busy} onclick={()=>run(()=>settings('move'))}>Переместить</button>
               {/if}
+            {/if}
+          </div>
+          {#if historyOpen&&baseline}
+            <div class="bar">
+              <strong>Текущая v{baseline.revision} → выбранная v{page.revision}</strong>
+              <button onclick={()=>baseline=null}>Закрыть сравнение</button>
             </div>
+            <Difference before={baseline.title+'\n\n'+baseline.body} after={page.title+'\n\n'+page.body}/>
+            {#if item?.write}
+              <button class="primary" disabled={busy} onclick={()=>run(restore)}>Восстановить как новую ревизию</button>
+            {/if}
           {/if}
           <h1>{page.title}</h1>
-          <article>{@html md.render(page.body)}</article>
+          <Outline {page} {historyOpen} {busy} write={!!item?.write}
+            copy={part=>run(()=>copyLink(part))} edit={part=>begin(false,false,part)}/>
+          <article>{@html render(page.body,index,cards,page.sections)}</article>
           {#if !historyOpen}
             {#key visibility}
               <Results target={page.id} {api} {visit} disabled={busy}/>

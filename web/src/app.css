@@ -65,3 +65,13 @@ nav small{display:block;color:#546c66}
 .searchBox{position:relative}
 .searchBox svg{position:absolute;left:11px;top:21px;color:#516964;pointer-events:none}
 .searchBox input[type=search]{padding-left:34px}
+
+article :is(h1,h2,h3,h4,h5,h6)[id]{scroll-margin-top:24px}
+article .page-card{display:flex;flex-direction:column;align-items:flex-start;gap:4px;padding:14px 18px;margin:16px 0;border-radius:10px;border:1px solid #c0ddd0;border-left:4px solid #26735e;background:#f4faf7;text-decoration:none}
+article .page-card:hover{background:#e8f4ee}
+article .page-card span{font-size:13px;color:#516964}
+article .page-card.missing{font-size:14px;color:#556b65;background:#f6f7f7;border-color:#d5dfdd}
+article :is(th,td){min-width:80px;text-align:left}
+article th{background:#f4f8f6}
+.page-actions{flex-wrap:wrap}
+.page-actions button{font-size:13px}

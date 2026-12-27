@@ -54,7 +54,8 @@ await withAccounts(async lab=>{
     sudo(...probe('check'))
     browser=await chromium.launch({channel:'chrome',headless:true,args:[
       '--no-proxy-server','--ignore-certificate-errors-spki-list='+['psina','kb'].map(pin).join(',')]})
-    const page=await browser.newPage()
+    const context=await browser.newContext()
+    const page=await context.newPage()
     page.setDefaultTimeout(20000)
     await page.goto(origin)
     await page.getByText('Войти через PSina',{exact:true}).click()
@@ -70,7 +71,7 @@ await withAccounts(async lab=>{
     const access=()=>page.evaluate(async key=>(await fetch('/api/v1/pages',
       {headers:{Authorization:'Bearer '+key}})).status,session)
     assert.equal(await access(),200)
-    const accountPage=await page.context().newPage()
+    const accountPage=await context.newPage()
     await accountPage.goto(issuer+'/account')
     accountPage.once('dialog',d=>d.accept())
     const logout=accountPage.waitForResponse(r=>r.url()===issuer+'/auth/logout-all')

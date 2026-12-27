@@ -61,3 +61,7 @@ nav small{display:block;color:#546c66}
 .page-actions{margin-top:10px;border-bottom:1px solid #e6edeb;padding-bottom:10px}
 @media(min-width:721px){aside{max-height:100dvh;position:sticky;top:0;overflow:auto}nav{overflow:auto;min-height:110px}}
 @media(max-width:720px){.spaceControls{display:flex;align-items:end;gap:8px;flex-wrap:wrap}.spaceSelect{flex:1;min-width:140px}.spaceControls label{width:100%}.spaceControls .textAction{margin-bottom:4px}}
+
+.searchBox{position:relative}
+.searchBox svg{position:absolute;left:11px;top:21px;color:#516964;pointer-events:none}
+.searchBox input[type=search]{padding-left:34px}

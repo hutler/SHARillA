@@ -8,9 +8,12 @@ import {createInterface} from 'node:readline'
 const repo=fileURLToPath(new URL('../../',import.meta.url))
 export const owner=randomBytes(32).toString('base64url')
 export const keyHeaders=(key=owner)=>({Authorization:'Bearer '+key})
+export const binary=join(repo,'target','debug',process.platform==='win32'?'sharilla.exe':'sharilla')
 export async function launch(db,...args){
-  const binary=join(repo,'target','debug',process.platform==='win32'?'sharilla.exe':'sharilla')
-  const child=spawn(binary,['--db',db,...args],{windowsHide:true,env:{...process.env,SHARILLA_OWNER_KEY:owner},stdio:['ignore','pipe','inherit']})
+  const pg=typeof db==='object'
+  const flags=pg?['--postgres']:['--db',db]
+  const child=spawn(binary,[...flags,...args],{windowsHide:true,env:{...process.env,SHARILLA_OWNER_KEY:owner,
+    SHARILLA_POSTGRES_URL:pg?db.url:''},stdio:['ignore','pipe','inherit']})
   const lines=createInterface({input:child.stdout})
   const done=once(child,'exit')
   const url=await Promise.race([once(lines,'line').then(([line])=>line),done.then(()=>{throw Error('Service exited')})])

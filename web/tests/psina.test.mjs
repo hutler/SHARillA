@@ -73,8 +73,11 @@ test('PSina · manifest, browser MFA, read-only, global logout and offline owner
         const child=await create('pages',{parent_id:old.pages[0].id,title:'Детали',body:'Данные',base_revision:0})
         const contents=async()=>await (await fetch(url,{headers:keyHeaders(reader)})).json()
         assert.equal((await contents()).pages.length,2)
+        const search=async()=>await (await fetch(app.url+'/api/v1/search?q='+encodeURIComponent('Дан'),{headers:keyHeaders(reader)})).json()
+        assert.equal((await search()).results[0].id,child.id)
         await create('tree',{action:'policy',id:old.pages[0].id,stamp:old.spaces[0].stamp,rule:{groups:null,psina:false}})
         assert.deepEqual((await contents()).pages,[])
+        assert.deepEqual(await search(),{total:0,results:[],suggestions:[]})
         for(const entry of [hidden,child,old.pages[0]]){
           assert.equal((await fetch(url+'/'+entry.id,{headers:keyHeaders(reader)})).status,404)
         }

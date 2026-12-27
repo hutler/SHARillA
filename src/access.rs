@@ -1,10 +1,11 @@
+use crate::db::Connection;
 use crate::{Api, App, Ctx, Failure, Status, bearer, psina};
 use argon2::{
     Argon2, PasswordHash, PasswordHasher, PasswordVerifier,
     password_hash::{SaltString, rand_core::OsRng},
 };
 use axum::{Json, extract::State, http::HeaderMap};
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::params;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -18,11 +19,6 @@ const MISSING: Failure = Failure(Status::NOT_FOUND);
 const CONFLICT: Failure = Failure(Status::CONFLICT);
 const BUSY: Failure = Failure(Status::TOO_MANY_REQUESTS);
 static WORKERS: Semaphore = Semaphore::const_new(2);
-
-pub fn init(db: &Connection) -> Api<()> {
-    db.execute_batch(include_str!("access.sql"))?;
-    Ok(())
-}
 
 pub fn audit(db: &Connection, actor: &str, action: &str, target: &str, detail: &str) -> Api<()> {
     db.execute(
@@ -69,27 +65,25 @@ impl Identity {
                 a.role = "psina";
             }
             Self::Local(token) => {
-                let (login,kind):(String,String)=db.query_row("SELECT a.login,a.kind FROM sessions s JOIN accounts a ON a.login=s.login
+                let (login,kind):(String,String)=db.optional("SELECT a.login,a.kind FROM sessions s JOIN accounts a ON a.login=s.login
                     WHERE s.fingerprint=? AND s.until>unixepoch() AND a.enabled=1 AND a.generation=s.generation",
-                    [fingerprint(&token)],|r|Ok((r.get(0)?,r.get(1)?))).optional()?.ok_or(UNKNOWN)?;
+                    params![fingerprint(&token)],|r|Ok((r.get(0)?,r.get(1)?)))?.ok_or(UNKNOWN)?;
                 a.login = login;
                 if kind == "operator" {
                     a.role = "operator";
-                    a.limited = db
-                        .prepare(
-                            "SELECT page FROM grants g WHERE login=? AND until>unixepoch()
+                    a.limited = db.collect(
+                        "SELECT page FROM grants g WHERE login=? AND until>unixepoch()
                         AND revision=(SELECT MAX(revision) FROM pages WHERE id=g.page)",
-                        )?
-                        .query_map([&a.login], |r| r.get(0))?
-                        .collect::<rusqlite::Result<_>>()?;
+                        params![&a.login],
+                        |r| r.get(0),
+                    )?;
                 } else {
-                    a.teams = db
-                        .prepare(
-                            "SELECT t.name,t.permission='editor' FROM memberships m
+                    a.teams = db.collect(
+                        "SELECT t.name,t.permission='editor' FROM memberships m
                         JOIN teams t ON t.name=m.team WHERE m.login=?",
-                        )?
-                        .query_map([&a.login], |r| Ok((r.get(0)?, r.get(1)?)))?
-                        .collect::<rusqlite::Result<_>>()?;
+                        params![&a.login],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )?;
                 }
             }
         }
@@ -104,7 +98,7 @@ fn fingerprint(token: &str) -> Vec<u8> {
 pub fn logout(db: &Connection, token: &str) -> Api<()> {
     db.execute(
         "DELETE FROM sessions WHERE fingerprint=?",
-        [fingerprint(token)],
+        params![fingerprint(token)],
     )?;
     Ok(())
 }
@@ -150,23 +144,21 @@ pub async fn login(State(app): Ctx, Json(req): Json<Login>) -> Api<Json<Value>> 
         .clone()
         .db(move |db| {
             // Bound failed sign-ins, including requests for non-existing accounts.
-            db.execute("DELETE FROM login_attempts WHERE at <= unixepoch()-60", [])?;
+            db.execute("DELETE FROM login_attempts WHERE at <= unixepoch()-60", &[])?;
             let issued = db.execute(
                 "INSERT INTO login_attempts(login) SELECT ?1 WHERE
                  (SELECT count(*) FROM login_attempts WHERE login=?1)<8
                  AND (SELECT count(*) FROM login_attempts)<120",
-                [&lookup],
+                params![&lookup],
             )?;
             if issued == 0 {
                 return Err(BUSY);
             }
-            Ok(db
-                .query_row(
-                    "SELECT digest,generation FROM accounts WHERE login=? AND enabled=1",
-                    [lookup],
-                    |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)),
-                )
-                .optional()?)
+            Ok(db.optional(
+                "SELECT digest,generation FROM accounts WHERE login=? AND enabled=1",
+                params![lookup],
+                |r| Ok((r.get::<String>(0)?, r.get::<i64>(1)?)),
+            )?)
         })
         .await?;
     let (digest, generation) = row.unwrap_or_else(|| (app.dummy.clone(), -1));
@@ -185,8 +177,8 @@ pub async fn login(State(app): Ctx, Json(req): Json<Login>) -> Api<Json<Value>> 
     }
     app.db(move |db| {
         let key = format!("local.{}", psina::random());
-        db.execute("DELETE FROM sessions WHERE until<=unixepoch()", [])?;
-        db.execute("DELETE FROM login_attempts WHERE login=?", [&name])?;
+        db.execute("DELETE FROM sessions WHERE until<=unixepoch()", &[])?;
+        db.execute("DELETE FROM login_attempts WHERE login=?", params![&name])?;
         // A block or password reset racing with the hash check invalidates this login.
         let n = db.execute(
             "INSERT INTO sessions(fingerprint,login,generation,until)
@@ -342,7 +334,8 @@ impl Command {
                 if !crate::library::Tree::load(db)?.active(&page) {
                     return Err(CONFLICT);
                 }
-                let until: i64 = db.query_row("SELECT unixepoch()+?", [seconds], |r| r.get(0))?;
+                let until: i64 =
+                    db.query_row("SELECT unixepoch()+?", params![seconds], |r| r.get(0))?;
                 let count=db.execute("INSERT INTO grants(login,page,revision,until)
                     SELECT login,?2,?3,?4 FROM accounts WHERE login=?1 AND kind='operator' AND enabled=1
                     AND ?3=(SELECT MAX(revision) FROM pages WHERE id=?2)
@@ -375,9 +368,9 @@ impl Command {
 }
 
 fn logout_all(db: &Connection, login: &str) -> Api<()> {
-    db.execute("DELETE FROM login_attempts WHERE login=?", [login])?;
-    db.execute("DELETE FROM sessions WHERE login=?", [login])?;
-    db.execute("DELETE FROM grants WHERE login=?", [login])?;
+    db.execute("DELETE FROM login_attempts WHERE login=?", params![login])?;
+    db.execute("DELETE FROM sessions WHERE login=?", params![login])?;
+    db.execute("DELETE FROM grants WHERE login=?", params![login])?;
     Ok(())
 }
 
@@ -416,9 +409,9 @@ pub async fn change(
 fn rows(
     db: &Connection,
     sql: &str,
-    f: impl FnMut(&rusqlite::Row) -> rusqlite::Result<Value>,
-) -> rusqlite::Result<Vec<Value>> {
-    db.prepare(sql)?.query_map([], f)?.collect()
+    f: impl FnMut(&crate::db::Row) -> anyhow::Result<Value>,
+) -> anyhow::Result<Vec<Value>> {
+    db.collect(sql, &[], f)
 }
 
 pub async fn dashboard(State(app): Ctx, h: HeaderMap) -> Api<Json<Value>> {
@@ -429,19 +422,19 @@ pub async fn dashboard(State(app): Ctx, h: HeaderMap) -> Api<Json<Value>> {
             "SELECT login,kind,enabled FROM accounts ORDER BY login",
             |r| {
                 Ok(json!({
-                    "login":r.get::<_,String>(0)?,
-                    "kind":r.get::<_,String>(1)?,
-                    "enabled":r.get::<_,bool>(2)?
+                    "login":r.get::<String>(0)?,
+                    "kind":r.get::<String>(1)?,
+                    "enabled":r.get::<bool>(2)?
                 }))
             },
         )?;
         let groups = rows(db, "SELECT name,permission FROM teams ORDER BY name", |r| {
-            Ok(json!({"name":r.get::<_,String>(0)?, "permission":r.get::<_,String>(1)?}))
+            Ok(json!({"name":r.get::<String>(0)?, "permission":r.get::<String>(1)?}))
         })?;
         let memberships = rows(
             db,
             "SELECT login,team FROM memberships ORDER BY team,login",
-            |r| Ok(json!({"login":r.get::<_,String>(0)?, "team":r.get::<_,String>(1)?})),
+            |r| Ok(json!({"login":r.get::<String>(0)?, "team":r.get::<String>(1)?})),
         )?;
         let grants = rows(
             db,
@@ -449,10 +442,10 @@ pub async fn dashboard(State(app): Ctx, h: HeaderMap) -> Api<Json<Value>> {
              AND revision=(SELECT MAX(revision) FROM pages WHERE id=g.page) ORDER BY until",
             |r| {
                 Ok(json!({
-                    "login":r.get::<_,String>(0)?,
-                    "page":r.get::<_,String>(1)?,
-                    "revision":r.get::<_,i64>(2)?,
-                    "until":r.get::<_,i64>(3)?
+                    "login":r.get::<String>(0)?,
+                    "page":r.get::<String>(1)?,
+                    "revision":r.get::<i64>(2)?,
+                    "until":r.get::<i64>(3)?
                 }))
             },
         )?;
@@ -461,11 +454,11 @@ pub async fn dashboard(State(app): Ctx, h: HeaderMap) -> Api<Json<Value>> {
             "SELECT at,actor,action,target,detail FROM audit ORDER BY id DESC LIMIT 100",
             |r| {
                 Ok(json!({
-                    "at":r.get::<_,i64>(0)?,
-                    "actor":r.get::<_,String>(1)?,
-                    "action":r.get::<_,String>(2)?,
-                    "target":r.get::<_,String>(3)?,
-                    "detail":r.get::<_,String>(4)?
+                    "at":r.get::<i64>(0)?,
+                    "actor":r.get::<String>(1)?,
+                    "action":r.get::<String>(2)?,
+                    "target":r.get::<String>(3)?,
+                    "detail":r.get::<String>(4)?
                 }))
             },
         )?;

@@ -1,4 +1,5 @@
-use rusqlite::{Connection, OptionalExtension, params};
+use crate::db::Connection;
+use rusqlite::params;
 use serde::{Deserialize, Serialize};
 
 #[derive(Serialize, Debug)]
@@ -27,36 +28,27 @@ pub struct Entry {
     pub title: String,
 }
 
-pub fn init(db: &Connection) -> rusqlite::Result<()> {
-    db.execute_batch(
-        "CREATE TABLE IF NOT EXISTS pages (
-        id TEXT NOT NULL, revision INTEGER NOT NULL, title TEXT NOT NULL,
-        body TEXT NOT NULL, PRIMARY KEY (id, revision)
-    )",
-    )
-}
-
-pub fn list(db: &Connection) -> rusqlite::Result<Vec<Entry>> {
-    db.prepare(
+pub fn list(db: &Connection) -> anyhow::Result<Vec<Entry>> {
+    db.collect(
         "SELECT p.id,p.revision,p.title FROM pages p
         JOIN (SELECT id,MAX(revision) AS revision FROM pages GROUP BY id)
         USING(id,revision) ORDER BY p.rowid DESC",
-    )?
-    .query_map([], |r| {
-        Ok(Entry {
-            id: r.get(0)?,
-            revision: r.get(1)?,
-            title: r.get(2)?,
-        })
-    })?
-    .collect()
+        &[],
+        |r| {
+            Ok(Entry {
+                id: r.get(0)?,
+                revision: r.get(1)?,
+                title: r.get(2)?,
+            })
+        },
+    )
 }
 
-pub fn read(db: &Connection, id: &str) -> rusqlite::Result<Option<Page>> {
-    db.query_row(
+pub fn read(db: &Connection, id: &str) -> anyhow::Result<Option<Page>> {
+    db.optional(
         "SELECT id,revision,title,body FROM pages WHERE id=?1
         ORDER BY revision DESC LIMIT 1",
-        [id],
+        params![id],
         |r| {
             Ok(Page {
                 id: r.get(0)?,
@@ -66,14 +58,17 @@ pub fn read(db: &Connection, id: &str) -> rusqlite::Result<Option<Page>> {
             })
         },
     )
-    .optional()
 }
 
 // Keep the comparison and insert in one write transaction, even across processes.
-pub fn save(tx: &rusqlite::Transaction, id: String, edit: Edit) -> rusqlite::Result<Option<Page>> {
+pub fn save(
+    tx: &crate::db::Transaction<'_>,
+    id: String,
+    edit: Edit,
+) -> anyhow::Result<Option<Page>> {
     let latest: i64 = tx.query_row(
         "SELECT COALESCE(MAX(revision),0) FROM pages WHERE id=?1",
-        [&id],
+        params![&id],
         |row| row.get(0),
     )?;
     if latest != edit.base_revision {
@@ -92,19 +87,21 @@ pub fn save(tx: &rusqlite::Transaction, id: String, edit: Edit) -> rusqlite::Res
     Ok(Some(page))
 }
 
-pub fn history(db: &Connection, id: &str) -> rusqlite::Result<Vec<Entry>> {
-    db.prepare("SELECT id,revision,title FROM pages WHERE id=? ORDER BY revision DESC")?
-        .query_map([id], |r| {
+pub fn history(db: &Connection, id: &str) -> anyhow::Result<Vec<Entry>> {
+    db.collect(
+        "SELECT id,revision,title FROM pages WHERE id=? ORDER BY revision DESC",
+        params![id],
+        |r| {
             Ok(Entry {
                 id: r.get(0)?,
                 revision: r.get(1)?,
                 title: r.get(2)?,
             })
-        })?
-        .collect()
+        },
+    )
 }
-pub fn version(db: &Connection, id: &str, rev: i64) -> rusqlite::Result<Option<Page>> {
-    db.query_row(
+pub fn version(db: &Connection, id: &str, rev: i64) -> anyhow::Result<Option<Page>> {
+    db.optional(
         "SELECT id,revision,title,body FROM pages WHERE id=? AND revision=?",
         params![id, rev],
         |r| {
@@ -116,16 +113,14 @@ pub fn version(db: &Connection, id: &str, rev: i64) -> rusqlite::Result<Option<P
             })
         },
     )
-    .optional()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     #[test]
-    fn stale_edit_keeps_both_revisions() -> rusqlite::Result<()> {
-        let mut db = Connection::open_in_memory()?;
-        init(&db)?;
+    fn stale_edit_keeps_both_revisions() -> anyhow::Result<()> {
+        let mut db = crate::storage::sqlite(":memory:")?;
         let edit = |base_revision, body: &str| Edit {
             title: "A".into(),
             body: body.into(),
@@ -142,8 +137,8 @@ mod tests {
         assert_eq!(list(&db)?.len(), 1);
         assert_eq!(read(&db, "a")?.unwrap().body, "second");
         assert_eq!(
-            db.query_row("SELECT body FROM pages WHERE revision=1", [], |row| row
-                .get::<_, String>(
+            db.query_row("SELECT body FROM pages WHERE revision=1", &[], |row| row
+                .get::<String>(
                 0
             ))?,
             "first"

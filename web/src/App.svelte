@@ -1,11 +1,13 @@
 <script lang="ts">
   import {onMount} from 'svelte'
+  import Results from './Results.svelte'
   import Access from './Access.svelte'
   import MarkdownIt from 'markdown-it'
   const md = new MarkdownIt({html:false}).disable('image')
   import type {Library,Entry,Page,Mode} from './library'
   import {trail} from './library'
   import TreeSettings from './TreeSettings.svelte'
+  let copied=$state(false)
   let lib=$state<Library|null>(null), selected=$state(''), mode=$state<Mode|null>(null)
   let parent=$state(''), editStamp=$state(''), collapsed=$state<string[]>([])
   let pages=$state<Entry[]>([]), page=$state<Page|null>(null)
@@ -27,10 +29,11 @@
   let key=$state(''), secret=$state(''), error=$state(''), search=$state('')
   let write=$state(false), enabled=$state(false), signed=$state(false), busy=$state(false)
   let edit=$state(false), preview=$state(false), title=$state(''), body=$state('')
-  let visible=$derived(pages.filter(p=>p.title.toLowerCase().includes(search.toLowerCase())))
+  // Invalidate rendered snippets, counts and backlinks together on ACL or revision changes.
+  let visibility=$derived(JSON.stringify(pages.map(e=>[e.id,e.revision,e.space_id])))
   let local=$state(false), login=$state(''), role=$state(''), display=$state(''), full=$state(false)
   let canHistory=$state(false), panel=$state(false), versions=$state<Entry[]>([]), historyOpen=$state(false)
-  let diagnostics=$state<{version:string,sqlite:string,psina:boolean}|null>(null)
+  let diagnostics=$state<{version:string,sqlite?:string,postgres?:string,psina:boolean}|null>(null)
   const endpoint='/api/v1/pages'
 
   function clear(){
@@ -39,14 +42,16 @@
     signed=false; key=''; secret=''; pages=[]; page=null; edit=false; body=''; title=''; search=''; write=false
     sessionStorage.removeItem('proof')
   }
-  async function api(path:string,method='GET',data?:object){
-    const res=await fetch(path,{method,headers:{
+  async function api(path:string,method='GET',data?:object,signal?:AbortSignal){
+    const res=await fetch(path,{method,signal,headers:{
       ...(key?{Authorization:'Bearer '+key}:{}),
       ...(data?{'Content-Type':'application/json'}:{})},body:data?JSON.stringify(data):undefined})
+    signal?.throwIfAborted()
     if(res.status===401){clear();throw Error('Доступ закрыт. Проверьте данные для входа.')}
     if(res.status===409&&path==='/api/v1/tree')throw Error('Название уже занято или настройки изменились. Закройте форму и обновите список.')
     if(res.status===409&&path==='/api/v1/admin')throw Error('Проверьте уникальность имени и актуальность выбранной ревизии.')
     if(res.status===429)throw Error('Слишком много попыток. Попробуйте позже.')
+    if(res.status===400&&path.startsWith('/api/v1/search'))throw Error('Введите до 12 слов и 256 символов.')
     if(res.status===404)throw Error('Страница недоступна.')
     if(res.status===409)throw Error('Страница уже изменилась. Скопируйте свой текст и откройте последнюю версию.')
     if(!res.ok)throw Error(res.status===413?'Текст слишком большой. Ограничение запроса — 1 МБ.':'Запрос отклонён. Проверьте настройки и доступность службы.')
@@ -65,6 +70,7 @@
       data.login+' · '+(role==='operator'?'Оператор':write?'Редактирование':full?'Чтение':'Участник')
   }
   async function open(id?:string){
+    copied=false
     page=null;versions=[];historyOpen=false;panel=false;mode=null
     if(id){
       const entry=index.get(id)
@@ -75,6 +81,13 @@
       page=await api(endpoint+'/'+id)
     }
     history.replaceState(null,'',id?'#/page/'+id:'/')
+  }
+  function visit(id:string){
+    void run(async()=>{
+      search=''
+      showList(await api(endpoint))
+      await open(id)
+    })
   }
   async function load(id?:string){
     showList(await api(endpoint))
@@ -116,6 +129,15 @@
     const value=secret;secret=''
     key=local?(await api('/auth/local','POST',{login,password:value})).session:value.trim()
     await load()
+  }
+  async function copyLink(){
+    if(!page)return
+    const label=page.title.replace(/[\\[\]!`*_<>~]/g,char=>'\\'+char).replace(/[\r\n]/g,' ')
+    try{
+      await navigator.clipboard.writeText('['+label+'](#/page/'+page.id+')')
+      copied=true
+      setTimeout(()=>copied=false,2500)
+    }catch{throw Error('Браузер запретил копирование. Скопируйте адрес страницы из адресной строки.')}
   }
   async function exportPage(){
     if(!page)return
@@ -244,19 +266,18 @@
           <button class="textAction" disabled={busy||edit} onclick={()=>run(()=>settings('create'))}>＋ Новое пространство</button>
         {/if}
       </div>
-      <input type="search" aria-label="Поиск по названию" placeholder="Поиск по всем пространствам" bind:value={search}/>
-      <div class="caption">{search?'Найдено':'Страницы'} · {search?visible.length:current.length}</div>
-      <nav aria-label="Дерево страниц">
-        {#if search}
-          {#each visible as match (match.id)}
-            <button disabled={busy||edit} onclick={()=>run(async()=>{search='';await open(match.id)})}>{match.title}
-              <small>{lib?.spaces.find(s=>s.id===match.space_id)?.title}</small>
-            </button>
-          {:else}<p>Ничего не найдено</p>{/each}
-        {:else}
-          {@render tree('',0)}
-        {/if}
-      </nav>
+      <div class="searchBox">
+        <svg aria-hidden="true" width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="10" cy="10" r="7"/><path d="m15 15 6 6"/></svg>
+        <input type="search" aria-label="Поиск по тексту и названиям" maxlength="256" placeholder="Поиск по всей базе" bind:value={search}/>
+      </div>
+      {#if search.trim()}
+        {#key visibility}
+          <Results query={search} complete={value=>search=value} {api} {visit} {lib} disabled={busy||edit}/>
+        {/key}
+      {:else}
+        <div class="caption">Страницы · {current.length}</div>
+        <nav aria-label="Дерево страниц">{@render tree('',0)}</nav>
+      {/if}
       {#if space?.write}<button class="primary" disabled={busy||edit} onclick={()=>begin(true)}>＋ Новая страница</button>{/if}
       {#if lib?.archived.length}
         <button class="textAction" disabled={busy||edit} onclick={()=>run(()=>settings('archive'))}>Архив · {lib.archived.length}</button>
@@ -272,7 +293,7 @@
       <section>
         {#if error}<p role="alert">{error}</p>{/if}
         {#if role==='operator'&&diagnostics}
-          <p class="diagnostics">Служба работает · SHARillA {diagnostics.version} · SQLite {diagnostics.sqlite} · PSina {diagnostics.psina?'настроена':'отключена'}</p>
+          <p class="diagnostics">Служба работает · SHARillA {diagnostics.version} · {diagnostics.postgres?'PostgreSQL '+diagnostics.postgres:'SQLite '+diagnostics.sqlite} · PSina {diagnostics.psina?'настроена':'отключена'}</p>
         {/if}
         {#if mode&&lib}
           {#key mode}
@@ -312,6 +333,7 @@
           {/if}
           {#if !historyOpen&&(item?.write||space?.manage)}
             <div class="page-actions">
+              <button disabled={busy} onclick={()=>run(copyLink)}>{copied?'Ссылка скопирована':'Скопировать Markdown-ссылку'}</button>
               {#if item?.write}<button disabled={busy} onclick={()=>begin(true,true)}>＋ Дочерняя страница</button>{/if}
               {#if space?.manage}
                 <button disabled={busy} onclick={()=>run(()=>settings('page'))}>Доступ к странице</button>
@@ -321,6 +343,11 @@
           {/if}
           <h1>{page.title}</h1>
           <article>{@html md.render(page.body)}</article>
+          {#if !historyOpen}
+            {#key visibility}
+              <Results target={page.id} {api} {visit} disabled={busy}/>
+            {/key}
+          {/if}
         {:else}
           <h1>{current.length?'Выберите страницу':full?'Здесь пока нет страниц':'Нет доступных страниц'}</h1>
           {#if !full}<p>{role==='operator'?'Владелец может выдать временный доступ к отдельной ревизии.':role==='owner'?'Создайте пространство или откройте архив.':'Владелец может предоставить доступ к пространству.'}</p>{/if}

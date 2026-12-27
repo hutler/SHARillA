@@ -1,7 +1,10 @@
 #![forbid(unsafe_code)]
 mod access;
+mod db;
 mod library;
 mod psina;
+mod search;
+mod storage;
 mod store;
 
 use anyhow::{Result, ensure};
@@ -22,6 +25,10 @@ use std::sync::{Arc, Mutex};
 struct Options {
     #[arg(long, default_value = "sharilla.db")]
     db: String,
+    #[arg(long,conflicts_with_all=["db","migrate_to_postgres"])]
+    postgres: bool,
+    #[arg(long)]
+    migrate_to_postgres: bool,
     #[arg(long, default_value_t = 0)]
     port: u16,
     #[arg(long,env="SHARILLA_PSINA_ISSUER",requires_all=["client","reader"])]
@@ -37,7 +44,7 @@ struct Options {
 }
 
 struct App {
-    store: Mutex<rusqlite::Connection>,
+    store: Mutex<db::Connection>,
     owner: String,
     dummy: String,
     provider: Option<psina::Provider>,
@@ -50,8 +57,8 @@ impl From<Status> for Failure {
         Self(s)
     }
 }
-impl From<rusqlite::Error> for Failure {
-    fn from(_: rusqlite::Error) -> Self {
+impl From<anyhow::Error> for Failure {
+    fn from(_: anyhow::Error) -> Self {
         Self(Status::INTERNAL_SERVER_ERROR)
     }
 }
@@ -73,7 +80,7 @@ fn bearer(h: &HeaderMap) -> Api<&str> {
 impl App {
     async fn db<T: Send + 'static>(
         self: Arc<Self>,
-        f: impl FnOnce(&mut rusqlite::Connection) -> Api<T> + Send + 'static,
+        f: impl FnOnce(&mut db::Connection) -> Api<T> + Send + 'static,
     ) -> Api<T> {
         tokio::task::spawn_blocking(move || {
             let mut db = self
@@ -89,7 +96,7 @@ impl App {
     async fn authorized<T: Send + 'static>(
         self: Arc<Self>,
         h: &HeaderMap,
-        f: impl FnOnce(&rusqlite::Transaction, access::Access) -> Api<T> + Send + 'static,
+        f: impl FnOnce(&db::Transaction<'_>, access::Access) -> Api<T> + Send + 'static,
     ) -> Api<T> {
         let key = bearer(h)?;
         let identity = if key == self.owner {
@@ -105,7 +112,7 @@ impl App {
         };
         self.db(move |db| {
             // Resolve membership and grants in the same snapshot as the operation.
-            let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            let tx = db.transaction()?;
             let who = identity.resolve(&tx)?;
             let result = f(&tx, who)?;
             tx.commit()?;
@@ -192,10 +199,15 @@ async fn diagnostics(State(app): Ctx, h: HeaderMap) -> Api<Json<Value>> {
         if !matches!(a.role, "operator" | "owner") {
             return Err(Status::FORBIDDEN.into());
         }
-        let sqlite: String = db.query_row("SELECT sqlite_version()", [], |r| r.get(0))?;
-        Ok(Json(
-            json!({"version":env!("CARGO_PKG_VERSION"),"sqlite":sqlite,"psina":enabled}),
-        ))
+        let sql = if db.is_pg() {
+            "SELECT current_setting('server_version')"
+        } else {
+            "SELECT sqlite_version()"
+        };
+        let version: String = db.query_row(sql, &[], |r| r.get(0))?;
+        let mut info = json!({"version":env!("CARGO_PKG_VERSION"),"psina":enabled});
+        info[if db.is_pg() { "postgres" } else { "sqlite" }] = json!(version);
+        Ok(Json(info))
     })
     .await
 }
@@ -215,7 +227,9 @@ async fn save(
         } else if matches!(a.role, "psina" | "operator") {
             return Err(Status::FORBIDDEN.into());
         }
-        if edit.title.trim().is_empty()
+        if edit.body.contains('\0')
+            || edit.title.contains('\0')
+            || edit.title.trim().is_empty()
             || edit.title.chars().count() > 180
             || edit.base_revision < 0
             || (edit.base_revision == 0) != id.is_none()
@@ -236,6 +250,7 @@ async fn save(
             }
         };
         let p = store::save(db, key, edit)?.ok_or(Status::CONFLICT)?;
+        search::index(db, &p)?;
         access::audit(db, &a.login, "publish", &p.id, &p.revision.to_string())?;
         Ok(Json(p))
     })
@@ -323,6 +338,11 @@ async fn main() -> Result<()> {
         println!("{}", psina::random());
         return Ok(());
     }
+    if o.migrate_to_postgres {
+        tokio::task::spawn_blocking(move || storage::migrate(&o.db)).await??;
+        println!("Migration verified. Use --postgres to select PostgreSQL.");
+        return Ok(());
+    }
     let owner = std::env::var("SHARILLA_OWNER_KEY").unwrap_or_default();
     ensure!(
         owner.len() == 43
@@ -343,12 +363,14 @@ async fn main() -> Result<()> {
         )?),
         _ => None,
     };
-    let db = rusqlite::Connection::open(o.db)?;
-    let schema_version: i64 = db.pragma_query_value(None, "user_version", |row| row.get(0))?;
-    anyhow::ensure!(schema_version <= 3, "Unsupported database version");
-    store::init(&db)?;
-    access::init(&db).map_err(|_| anyhow::anyhow!("Cannot initialise local accounts"))?;
-    db.execute_batch(include_str!("library.sql"))?;
+    let db = tokio::task::spawn_blocking(move || {
+        if o.postgres {
+            storage::postgres()
+        } else {
+            storage::sqlite(&o.db)
+        }
+    })
+    .await??;
     let dummy =
         access::dummy().map_err(|_| anyhow::anyhow!("Cannot initialise password hashing"))?;
     let enabled = provider.is_some();
@@ -384,6 +406,8 @@ async fn main() -> Result<()> {
             "/healthz",
             get(move || async move { Json(json!({"ready":true,"psina":enabled})) }),
         )
+        .route("/api/v1/search", get(search::find))
+        .route("/api/v1/pages/{id}/backlinks", get(search::backlinks))
         .route("/api/v1/tree", post(library::change))
         .route("/api/v1/pages", get(list).post(create))
         .route("/api/v1/pages/{id}", get(read).merge(put(update)))

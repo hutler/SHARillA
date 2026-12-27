@@ -25,7 +25,7 @@
   const verbs:Record<string,string>={
     create_space:'Новое пространство',settings:'Настройки пространства',policy:'Доступ к странице',
     move:'Перенос раздела',archive:'В архив',restore:'Восстановление',account:'Новый пользователь',group:'Новая группа',join:'Добавление в группу',
-    leave:'Исключение из группы',grant:'Временный доступ',revoke:'Отзыв доступа',read:'Чтение оператором',
+    leave:'Исключение из группы',grant:'Временный доступ',revoke:'Отзыв доступа',read:'Чтение оператором',snippet:'Фрагмент для оператора',
     publish:'Публикация',password:'Смена пароля',enable:'Разблокировка',disable:'Блокировка'}
   function when(time:number){return new Date(time*1000).toLocaleString('ru-RU')}
   function pageName(id:string){return pages.find(p=>p.id===id)?.title??id}

@@ -1,11 +1,12 @@
 //! The tree and all permissions used by a request share its SQLite transaction.
+use crate::db::Connection;
 use crate::{
     Api, Ctx, Failure, Status,
     access::{self, Access},
     psina, store,
 };
 use axum::{Json, extract::State, http::HeaderMap};
-use rusqlite::{Connection, params};
+use rusqlite::params;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -122,10 +123,10 @@ struct Scope<'a> {
 impl Tree {
     pub fn load(db: &Connection) -> Api<Self> {
         let mut spaces = BTreeMap::new();
-        let mut stmt =
-            db.prepare("SELECT id,title,manager,policy,stamp,archived FROM spaces ORDER BY id")?;
-        let mut rows = stmt.query([])?;
-        while let Some(r) = rows.next()? {
+        for r in db.query(
+            "SELECT id,title,manager,policy,stamp,archived FROM spaces ORDER BY id",
+            &[],
+        )? {
             let id: String = r.get(0)?;
             spaces.insert(
                 id.clone(),
@@ -133,23 +134,21 @@ impl Tree {
                     id,
                     title: r.get(1)?,
                     manager: r.get(2)?,
-                    policy: serde_json::from_str(&r.get::<_, String>(3)?).map_err(|_| INTERNAL)?,
+                    policy: serde_json::from_str(&r.get::<String>(3)?).map_err(|_| INTERNAL)?,
                     stamp: r.get(4)?,
                     archived: r.get(5)?,
                 },
             );
         }
         let mut nodes = BTreeMap::new();
-        let mut stmt = db.prepare("SELECT id,space,parent,policy,archived FROM locations")?;
-        let mut rows = stmt.query([])?;
-        while let Some(r) = rows.next()? {
+        for r in db.query("SELECT id,space,parent,policy,archived FROM locations", &[])? {
             nodes.insert(
                 r.get(0)?,
                 Node {
                     space: r.get(1)?,
                     parent: r.get(2)?,
                     policy: r
-                        .get::<_, Option<String>>(3)?
+                        .get::<Option<String>>(3)?
                         .map(|s| serde_json::from_str(&s))
                         .transpose()
                         .map_err(|_| INTERNAL)?,
@@ -157,10 +156,10 @@ impl Tree {
                 },
             );
         }
-        let teams = db
-            .prepare("SELECT name,permission FROM teams")?
-            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
-            .collect::<rusqlite::Result<_>>()?;
+        let teams: BTreeMap<String, String> =
+            db.collect("SELECT name,permission FROM teams", &[], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })?;
         Ok(Self {
             spaces,
             nodes,
@@ -324,11 +323,11 @@ impl Tree {
             result["teams"] = json!(self.teams)
         }
         if a.role == "owner" {
-            result["members"] = json!(
-                db.prepare("SELECT login FROM accounts WHERE kind='member' ORDER BY login")?
-                    .query_map([], |r| r.get::<_, String>(0))?
-                    .collect::<rusqlite::Result<Vec<_>>>()?
-            );
+            result["members"] = json!(db.collect::<_, Vec<_>>(
+                "SELECT login FROM accounts WHERE kind='member' ORDER BY login",
+                &[],
+                |r| r.get::<String>(0)
+            )?);
         }
         Ok(result)
     }
@@ -379,7 +378,7 @@ fn unique_title(db: &Connection, title: &str, except: &str) -> Api<()> {
     if db.query_row(
         "SELECT EXISTS(SELECT 1 FROM spaces WHERE title=? AND id<>?)",
         params![title, except],
-        |r| r.get::<_, bool>(0),
+        |r| r.get::<bool>(0),
     )? {
         return Err(CONFLICT);
     }
@@ -395,20 +394,20 @@ fn bump(db: &Connection, id: &str) -> Api<()> {
 }
 
 fn descendants(db: &Connection, id: &str) -> Api<Vec<String>> {
-    Ok(db.prepare("WITH RECURSIVE branch(id) AS (
+    Ok(db.collect("WITH RECURSIVE branch(id) AS (
         SELECT id FROM locations WHERE id=? UNION SELECT l.id FROM locations l JOIN branch b ON l.parent=b.id
-    ) SELECT id FROM branch ORDER BY id")?.query_map([id],|r|r.get(0))?.collect::<rusqlite::Result<_>>()?)
+    ) SELECT id FROM branch ORDER BY id",params![id],|r|r.get(0))?)
 }
 
 fn revoke(db: &Connection, space: &str, root: Option<&str>) -> Api<()> {
     if let Some(id) = root {
         db.execute("WITH RECURSIVE branch(id) AS (
             SELECT id FROM locations WHERE id=? UNION SELECT l.id FROM locations l JOIN branch b ON l.parent=b.id
-        ) DELETE FROM grants WHERE page IN (SELECT id FROM branch)",[id])?;
+        ) DELETE FROM grants WHERE page IN (SELECT id FROM branch)",params![id])?;
     } else {
         db.execute(
             "DELETE FROM grants WHERE page IN (SELECT id FROM locations WHERE space=?)",
-            [space],
+            params![space],
         )?;
     }
     Ok(())
@@ -467,8 +466,8 @@ impl Tree {
                 if let Some(login) = &manager
                     && !db.query_row(
                         "SELECT EXISTS(SELECT 1 FROM accounts WHERE kind='member' AND login=?)",
-                        [login],
-                        |r| r.get::<_, bool>(0),
+                        params![login],
+                        |r| r.get::<bool>(0),
                     )?
                 {
                     return Err(BAD);
@@ -623,11 +622,15 @@ impl Tree {
     fn preview(&self, db: &Connection, next: &Tree, ids: &[String], root: &str) -> Api<Value> {
         let mut changes = Vec::new();
         let mut digest = Sha256::new();
-        let mut query = db.prepare("SELECT MAX(revision) FROM pages WHERE id=?")?;
+
         for key in ids {
             let before = self.page_scope(key)?;
             let after = next.page_scope(key)?;
-            let revision: i64 = query.query_row([key], |r| r.get(0))?;
+            let revision: i64 = db.query_row(
+                "SELECT MAX(revision) FROM pages WHERE id=?",
+                params![key],
+                |r| r.get(0),
+            )?;
             let old = &self.nodes[key];
             let new = &next.nodes[key];
             digest.update(
@@ -643,34 +646,30 @@ impl Tree {
             }
         }
         // Include group changes without revealing the user directory to delegated managers.
-        let mut members=db.prepare("SELECT m.login,m.team,t.permission,a.enabled FROM memberships m
-            JOIN teams t ON t.name=m.team JOIN accounts a ON a.login=m.login ORDER BY m.login,m.team")?;
-        let mut rows = members.query([])?;
-        while let Some(r) = rows.next()? {
+        for r in db.query("SELECT m.login,m.team,t.permission,a.enabled FROM memberships m
+            JOIN teams t ON t.name=m.team JOIN accounts a ON a.login=m.login ORDER BY m.login,m.team",&[])? {
             digest.update(
                 serde_json::to_vec(&(
-                    r.get::<_, String>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, String>(2)?,
-                    r.get::<_, bool>(3)?,
+                    r.get::<String>(0)?,
+                    r.get::<String>(1)?,
+                    r.get::<String>(2)?,
+                    r.get::<bool>(3)?,
                 ))
                 .map_err(|_| INTERNAL)?,
             );
         }
         // A replacement or extension of a grant also invalidates a preview.
-        let mut grants = db.prepare("WITH RECURSIVE branch(id) AS (
+        let mut count = 0;
+        for r in db.query("WITH RECURSIVE branch(id) AS (
             SELECT id FROM locations WHERE id=? UNION SELECT l.id FROM locations l JOIN branch b ON l.parent=b.id
         ) SELECT login,page,revision,until FROM grants g WHERE page IN (SELECT id FROM branch) AND until>unixepoch()
-        AND revision=(SELECT MAX(revision) FROM pages WHERE id=g.page) ORDER BY page,login")?;
-        let mut rows = grants.query([root])?;
-        let mut count = 0;
-        while let Some(r) = rows.next()? {
+        AND revision=(SELECT MAX(revision) FROM pages WHERE id=g.page) ORDER BY page,login",params![root])? {
             digest.update(
                 serde_json::to_vec(&(
-                    r.get::<_, String>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, i64>(2)?,
-                    r.get::<_, i64>(3)?,
+                    r.get::<String>(0)?,
+                    r.get::<String>(1)?,
+                    r.get::<i64>(2)?,
+                    r.get::<i64>(3)?,
                 ))
                 .map_err(|_| INTERNAL)?,
             );

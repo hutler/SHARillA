@@ -1,0 +1,73 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "api",
+    "extension",
+    "subject",
+    "page_id",
+    "revision",
+    "operation"
+  ],
+  "properties": {
+    "api": {
+      "const": 1
+    },
+    "extension": {
+      "type": "string",
+      "pattern": "^[a-zA-Z0-9_-]{1,128}$"
+    },
+    "subject": {
+      "type": "string",
+      "maxLength": 128,
+      "minLength": 1
+    },
+    "page_id": {
+      "type": "string",
+      "pattern": "^[a-zA-Z0-9_-]{1,128}$"
+    },
+    "revision": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "operation": {
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "object_id"
+          ],
+          "properties": {
+            "kind": {
+              "const": "card.read"
+            },
+            "object_id": {
+              "type": "string",
+              "pattern": "^[a-zA-Z0-9_-]{1,128}$"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "event_id"
+          ],
+          "properties": {
+            "kind": {
+              "const": "article.updated"
+            },
+            "event_id": {
+              "type": "string",
+              "pattern": "^[a-zA-Z0-9_-]{1,128}$"
+            }
+          }
+        }
+      ]
+    }
+  }
+}

@@ -372,6 +372,10 @@ pub fn page_link(url: &str) -> Option<&str> {
 // Only a root-level fenced block containing one local page ID is a card.
 // Rendering and export never fetch URLs or execute instructions from Markdown.
 pub fn cards(text: &str) -> Vec<(std::ops::Range<usize>, String)> {
+    blocks(text, "sharilla-page")
+}
+
+pub fn blocks(text: &str, name: &str) -> Vec<(std::ops::Range<usize>, String)> {
     let mut refs = Vec::new();
     let mut depth = 0;
     let mut block = None;
@@ -380,7 +384,7 @@ pub fn cards(text: &str) -> Vec<(std::ops::Range<usize>, String)> {
             Event::Start(tag) => {
                 if depth == 0
                     && let Tag::CodeBlock(CodeBlockKind::Fenced(info)) = tag
-                    && info.trim() == "sharilla-page"
+                    && info.trim() == name
                 {
                     block = Some((span, String::new()));
                 }

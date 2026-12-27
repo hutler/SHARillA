@@ -3,6 +3,7 @@ mod access;
 mod db;
 mod document;
 mod drafts;
+mod extensions;
 mod images;
 mod library;
 mod psina;
@@ -70,6 +71,7 @@ struct App {
     page_cards: bool,
     files: std::path::PathBuf,
     policy: images::Policy,
+    extensions: extensions::Registry,
 }
 type Shared = Arc<App>;
 #[derive(Debug)]
@@ -453,6 +455,7 @@ async fn main() -> Result<()> {
     let state = Arc::new(App {
         page_cards,
         store: Mutex::new(db),
+        extensions: Default::default(),
         files,
         policy: images::Policy {
             limit,
@@ -528,6 +531,15 @@ async fn main() -> Result<()> {
         .route("/api/v1/drafts/{id}/references", post(images::reference))
         .route("/api/v1/drafts/{id}/files/{image}", get(images::draft))
         .route("/api/v1/pages/{id}/files/{image}", get(images::published))
+        .route("/api/v1/extensions", post(extensions::register))
+        .route(
+            "/api/v1/extensions/{name}",
+            put(extensions::grant).delete(extensions::disable),
+        )
+        .route(
+            "/api/v1/pages/{page}/extensions/{name}",
+            post(extensions::invoke),
+        )
         .route("/api/v1/search", get(search::find))
         .route("/api/v1/pages/{id}/backlinks", get(search::backlinks))
         .route("/api/v1/tree", post(library::change))

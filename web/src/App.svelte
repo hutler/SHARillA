@@ -1,5 +1,6 @@
 <script lang="ts">
   import {onMount,tick} from 'svelte'
+  import Cards from './Cards.svelte'
   import Attachments from './Attachments.svelte'
   import Editor from './Editor.svelte'
   import Drafts from './Drafts.svelte'
@@ -421,6 +422,9 @@
           <Outline {page} {historyOpen} {busy} write={!!item?.write}
             copy={part=>run(()=>copyLink(part))} edit={part=>begin(false,false,part)}/>
           <article use:pictures={{api,path:endpoint+'/'+page.id,content:page.body,revision:historyOpen?page.revision:undefined}}>{@html render(page.body,index,cards,page.sections)}</article>
+          {#key page.id+':'+page.revision}
+            <Cards {api} {page}/>
+          {/key}
           <Attachments {api} path={endpoint+'/'+page.id} content={page.body} revision={historyOpen?page.revision:undefined}/>
           {#if !historyOpen}
             {#key visibility}

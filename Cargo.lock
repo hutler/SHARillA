@@ -1913,7 +1913,7 @@ dependencies = [
 
 [[package]]
 name = "sharilla"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "anyhow",
  "argon2",
@@ -1930,9 +1930,20 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.10.9",
+ "sharilla-sdk",
  "tokio",
  "tokio-postgres",
  "tokio-postgres-rustls",
+]
+
+[[package]]
+name = "sharilla-sdk"
+version = "1.0.0"
+dependencies = [
+ "axum",
+ "serde",
+ "serde_json",
+ "tokio",
 ]
 
 [[package]]

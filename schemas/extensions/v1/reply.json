@@ -1,0 +1,45 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "oneOf": [
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "kind",
+        "title",
+        "detail"
+      ],
+      "properties": {
+        "kind": {
+          "const": "card"
+        },
+        "title": {
+          "type": "string",
+          "maxLength": 180,
+          "pattern": "\\S"
+        },
+        "detail": {
+          "type": "string",
+          "maxLength": 500
+        }
+      }
+    },
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "kind",
+        "event_id"
+      ],
+      "properties": {
+        "kind": {
+          "const": "ack"
+        },
+        "event_id": {
+          "type": "string",
+          "pattern": "^[a-zA-Z0-9_-]{1,128}$"
+        }
+      }
+    }
+  ]
+}

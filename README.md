@@ -10,7 +10,7 @@
 
 [Локальные пользователи и права](docs/ACCESS.md) · [Вход через PSina](docs/PSINA.md) · [Контракт HTTP](docs/API.md)
 
-[ТЗ и приёмка](docs/DESIGN.md) · [Проект досок](docs/BOARDS.md) · [Интеграции](docs/INTEGRATIONS.md)
+[ТЗ и приёмка](docs/DESIGN.md) · [SDK расширений](docs/EXTENSIONS.md) · [Проект досок](docs/BOARDS.md) · [Интеграции](docs/INTEGRATIONS.md)
 
 ## Запуск
 

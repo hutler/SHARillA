@@ -25,6 +25,9 @@ md.renderer.rules.fence=(tokens,i,options,context,renderer)=>{
   const env=context as Context
   const token=tokens[i]
   const id=token.content.trim()
+  if(token.level===0&&/^sharilla-ext-[\w-]{1,128}$/.test(token.info.trim())&&/^[\w-]{1,128}$/.test(id)){
+    return '<span class="attachment-mark">Карточка · '+md.utils.escapeHtml(token.info.trim().slice(13))+'</span>'
+  }
   if(!env.cards||token.level!==0||token.info.trim()!=='sharilla-page'||!/^[-\w]{1,128}$/.test(id)){
     return originalFence(tokens,i,options,context,renderer)
   }

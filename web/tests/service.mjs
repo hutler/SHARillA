@@ -8,7 +8,7 @@ import {createInterface} from 'node:readline'
 const repo=fileURLToPath(new URL('../../',import.meta.url))
 export const owner=randomBytes(32).toString('base64url')
 export const keyHeaders=(key=owner)=>({Authorization:'Bearer '+key})
-export const binary=join(repo,'target','debug',process.platform==='win32'?'sharilla.exe':'sharilla')
+export const binary=process.env.SHARILLA_TEST_BINARY||join(repo,'target','debug',process.platform==='win32'?'sharilla.exe':'sharilla')
 export async function launch(db,...args){
   const pg=typeof db==='object'
   const flags=pg?['--postgres']:['--db',db]

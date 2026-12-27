@@ -1,4 +1,6 @@
-# Вход через PSina в M03
+# Вход через PSina
+
+Для команды в локальной сети см. [серверный профиль](SERVER.md#psina). В нём используются веб-клиент с секретом и подписанные уведомления о выходе. Далее описан локальный режим.
 
 SHARillA использует [нативный профиль OIDC PSina](https://github.com/hutler/PSina/blob/211ecb301b1826442af7c16cfafc58888646e943/docs/OIDC.md). Он рассчитан на браузер на машине пользователя. Пароль и второй фактор вводятся только в PSina. Локальная работа доступна без регистрации клиента.
 
@@ -9,7 +11,7 @@ SHARillA использует [нативный профиль OIDC PSina](https
 3. После [настройки локального ключа](../README.md) запустите собранное приложение. Подставьте свои значения. Для публичного доверенного сертификата параметр `--ca` можно опустить.
 
 ```sh
-target/debug/sharilla --issuer https://accounts.studio.example:8443 --client CLIENT_ID --reader SUBJECT_ID --ca studio-ca.pem
+target/debug/sharilla --issuer https://accounts.studio.example:8443 --client=CLIENT_ID --reader SUBJECT_ID --ca studio-ca.pem
 ```
 
 4. Перейдите по напечатанному адресу и нажмите «Войти через PSina». Для отключения интеграции перезапустите приложение без этих параметров. Удалите также переменные `SHARILLA_PSINA_ISSUER`, `SHARILLA_PSINA_CLIENT`, `SHARILLA_PSINA_READER`, если они были установлены.

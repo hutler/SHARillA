@@ -50,7 +50,7 @@
   let edit=$derived(working!==null)
   // Invalidate rendered snippets, counts and backlinks together on ACL or revision changes.
   let visibility=$derived(JSON.stringify([pages.map(e=>[e.id,e.revision,e.space_id,e.write]),lib?.spaces.map(s=>[s.id,s.stamp,s.write])]))
-  let local=$state(false), login=$state(''), role=$state(''), display=$state(''), full=$state(false)
+  let local=$state(location.protocol==='https:'), login=$state(''), role=$state(''), display=$state(''), full=$state(false)
   let canHistory=$state(false), panel=$state(false), versions=$state<Entry[]>([]), historyOpen=$state(false)
   let diagnostics=$state<{version:string,sqlite?:string,postgres?:string,psina:boolean}|null>(null)
   const endpoint='/api/v1/pages'

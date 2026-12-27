@@ -15,3 +15,7 @@
 sharilla.files/
 
 /examples/build-card/target/
+
+# Private LAN credentials
+*.key
+*.secret

@@ -1,0 +1,23 @@
+[Unit]
+Description=SHARillA knowledge base on the LAN
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+User=sharilla
+Group=sharilla
+StateDirectory=sharilla
+StateDirectoryMode=0700
+WorkingDirectory=/var/lib/sharilla
+UMask=0077
+ExecStart=/usr/local/bin/sharilla --db /var/lib/sharilla/sharilla.db --files /var/lib/sharilla/files --owner-key-file /etc/sharilla/owner.key --listen 192.168.10.23:8443 --origin https://kb.studio.test:8443 --tls-cert /etc/sharilla/chain.pem --tls-key /etc/sharilla/key.pem
+Restart=on-failure
+RestartSec=10
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+
+[Install]
+WantedBy=multi-user.target

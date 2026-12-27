@@ -53,7 +53,7 @@ jobs:
           if [[ "$RUNNER_OS" == Windows ]]; then
             export SHARILLA_EXAMPLE="$(cygpath -w "$SHARILLA_EXAMPLE.exe")"
           fi
-          node --test --test-concurrency=1 web/tests/local.test.mjs web/tests/access.test.mjs web/tests/members.test.mjs web/tests/tree.test.mjs web/tests/navigation.test.mjs web/tests/search.test.mjs web/tests/document.test.mjs web/tests/drafts.test.mjs web/tests/editor.test.mjs web/tests/files.test.mjs web/tests/extensions.test.mjs
+          node --test --test-concurrency=1 web/tests/server.test.mjs web/tests/local.test.mjs web/tests/access.test.mjs web/tests/members.test.mjs web/tests/tree.test.mjs web/tests/navigation.test.mjs web/tests/search.test.mjs web/tests/document.test.mjs web/tests/drafts.test.mjs web/tests/editor.test.mjs web/tests/files.test.mjs web/tests/extensions.test.mjs
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
         with:
           repository: hutler/PSina

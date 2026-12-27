@@ -9,6 +9,7 @@ mod images;
 mod library;
 mod psina;
 mod search;
+mod server;
 mod storage;
 mod store;
 
@@ -36,6 +37,14 @@ struct Options {
     migrate_to_postgres: bool,
     #[arg(long, default_value_t = 0)]
     port: u16,
+    #[command(flatten)]
+    network: server::Network,
+    /// Read the owner key from a protected file instead of the environment.
+    #[arg(long)]
+    owner_key_file: Option<std::path::PathBuf>,
+    /// Protected PSina web client secret. Required with HTTPS and --issuer.
+    #[arg(long, requires_all=["issuer","listen"])]
+    client_secret_file: Option<std::path::PathBuf>,
     #[arg(long,env="SHARILLA_PSINA_ISSUER",requires_all=["client","reader"])]
     issuer: Option<String>,
     #[arg(long, env = "SHARILLA_PSINA_CLIENT", requires = "issuer")]
@@ -356,21 +365,24 @@ async fn logout(State(app): Ctx, h: HeaderMap) -> Api<Status> {
     Ok(Status::NO_CONTENT)
 }
 
-async fn guard(State(host): State<String>, req: Request, next: Next) -> Response {
-    if req
-        .headers()
-        .get(header::HOST)
-        .and_then(|h| h.to_str().ok())
-        != Some(host.as_str())
-        || (req.method() != "GET"
-            && req
-                .headers()
-                .get(header::ORIGIN)
-                .is_some_and(|o| *o != format!("http://{host}")))
-    {
-        return Status::FORBIDDEN.into_response();
-    }
-    let mut res = next.run(req).await;
+async fn guard(State(origin): State<String>, req: Request, next: Next) -> Response {
+    let host = origin.split_once("://").unwrap().1;
+    let headers = req.headers();
+    let valid = headers.get_all(header::HOST).iter().count() == 1
+        && headers
+            .get(header::HOST)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|s| s.eq_ignore_ascii_case(host))
+        && req.uri().authority().is_none()
+        && headers.get_all(header::ORIGIN).iter().count() <= 1
+        && headers
+            .get(header::ORIGIN)
+            .is_none_or(|value| value == origin.as_str());
+    let mut res = if valid {
+        next.run(req).await
+    } else {
+        Status::FORBIDDEN.into_response()
+    };
     for (name, value) in [
         ("cache-control", "no-store"),
         ("referrer-policy", "no-referrer"),
@@ -421,7 +433,10 @@ async fn main() -> Result<()> {
         println!("Verified {count} local attachment versions.");
         return Ok(());
     }
-    let owner = std::env::var("SHARILLA_OWNER_KEY").unwrap_or_default();
+    let owner = match o.owner_key_file {
+        Some(file) => std::fs::read_to_string(file)?.trim().to_owned(),
+        None => std::env::var("SHARILLA_OWNER_KEY").unwrap_or_default(),
+    };
     ensure!(
         owner.len() == 43
             && owner
@@ -429,14 +444,21 @@ async fn main() -> Result<()> {
                 .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_')),
         "Set SHARILLA_OWNER_KEY using sharilla --generate-key"
     );
-    let listener = tokio::net::TcpListener::bind(("127.0.0.1", o.port)).await?;
-    let host = listener.local_addr()?.to_string();
+    let endpoint = o.network.bind(o.port).await?;
+    ensure!(
+        endpoint.tls.is_none() || o.issuer.is_none() || o.client_secret_file.is_some(),
+        "HTTPS with PSina requires --client-secret-file and a web client"
+    );
     let provider = match (o.issuer, o.client, o.reader) {
         (Some(issuer), Some(client), Some(reader)) => Some(psina::Provider::new(
             issuer,
             client,
             reader,
-            format!("http://{host}/callback"),
+            format!("{}/callback", endpoint.origin),
+            o.client_secret_file
+                .map(std::fs::read_to_string)
+                .transpose()?
+                .map(|s| s.trim().to_owned()),
             o.ca.map(std::fs::read).transpose()?,
         )?),
         _ => None,
@@ -587,10 +609,15 @@ async fn main() -> Result<()> {
         .route("/auth/psina/start", post(start))
         .route("/auth/psina/finish", post(finish))
         .route("/auth/logout", post(logout))
+        .route(
+            "/backchannel",
+            post(psina::backchannel).layer(DefaultBodyLimit::max(32768)),
+        )
         .layer(DefaultBodyLimit::max(1024 * 1024))
-        .layer(middleware::from_fn_with_state(host.clone(), guard))
+        .layer(middleware::from_fn_with_state(
+            endpoint.origin.clone(),
+            guard,
+        ))
         .with_state(state);
-    println!("http://{host}");
-    axum::serve(listener, app).await?;
-    Ok(())
+    endpoint.serve(app).await
 }

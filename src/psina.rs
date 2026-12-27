@@ -1,4 +1,4 @@
-//! PSina native OIDC client. Only the local reader binding grants access.
+//! PSina native and confidential web OIDC client. Only the local reader binding grants access.
 use anyhow::{Context, Result, bail, ensure};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD as B64};
 use jsonwebtoken::{Algorithm, DecodingKey, Validation, decode, decode_header};
@@ -25,8 +25,37 @@ pub struct Provider {
     reader: String,
     callback: String,
     http: Client,
+    secret: Option<String>,
     attempts: Mutex<HashMap<String, Attempt>>,
-    sessions: Mutex<HashMap<String, (String, u64)>>,
+    sessions: Mutex<Sessions>,
+}
+#[derive(Default)]
+struct Sessions {
+    live: HashMap<String, Session>,
+    notices: HashMap<String, (String, u64)>,
+}
+#[derive(Clone)]
+struct Session {
+    token: String,
+    sid: String,
+    until: u64,
+}
+impl Sessions {
+    fn prune(&mut self, time: u64) {
+        self.live.retain(|_, s| s.until > time);
+        self.notices.retain(|_, (_, until)| *until > time);
+    }
+    fn revoke(&mut self, jti: String, sid: String, time: u64) -> Result<()> {
+        self.prune(time);
+        if let Some((old, _)) = self.notices.get(&jti) {
+            ensure!(*old == sid);
+        } else {
+            ensure!(self.notices.len() < 8192);
+        }
+        self.live.retain(|_, s| s.sid != sid);
+        self.notices.insert(jti, (sid, time + 28800));
+        Ok(())
+    }
 }
 struct Attempt {
     state: String,
@@ -59,6 +88,7 @@ impl Provider {
         client_id: String,
         reader: String,
         callback: String,
+        secret: Option<String>,
         ca: Option<Vec<u8>>,
     ) -> Result<Self> {
         let url = Url::parse(&issuer)?;
@@ -70,6 +100,17 @@ impl Provider {
             !client_id.is_empty() && !reader.is_empty(),
             "Missing PSina binding"
         );
+        if let Some(value) = &secret {
+            ensure!(
+                callback.starts_with("https://")
+                    && value.len() == 43
+                    && B64.decode(value).is_ok_and(|bytes| bytes.len() == 32)
+                    && client_id
+                        .bytes()
+                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_')),
+                "Invalid web client ID or secret file"
+            );
+        }
         let mut builder = Client::builder()
             .https_only(true)
             .redirect(reqwest::redirect::Policy::none())
@@ -84,6 +125,7 @@ impl Provider {
             reader,
             callback,
             http: builder.build()?,
+            secret,
             attempts: Mutex::default(),
             sessions: Mutex::default(),
         })
@@ -102,6 +144,16 @@ impl Provider {
             ("userinfo_endpoint", "userinfo"),
         ] {
             ensure!(meta[field] == format!("{}/oidc/{path}", self.issuer));
+        }
+        if self.secret.is_some() {
+            ensure!(
+                meta["backchannel_logout_supported"] == true
+                    && meta["backchannel_logout_session_supported"] == true
+                    && meta["revocation_endpoint"] == format!("{}/oidc/revoke", self.issuer)
+                    && meta["token_endpoint_auth_methods_supported"]
+                        .as_array()
+                        .is_some_and(|v| v.iter().any(|a| a == "client_secret_basic"))
+            );
         }
         let attempt = Attempt {
             state: random(),
@@ -131,9 +183,10 @@ impl Provider {
         Ok(json!({"url":url.as_str(),"proof":proof}))
     }
 
-    async fn verify(&self, jwt: &str, nonce: &str) -> Result<u64> {
+    async fn signed(&self, jwt: &str, typ: &str) -> Result<Value> {
+        ensure!(jwt.len() <= 16384);
         let h = decode_header(jwt)?;
-        ensure!(h.alg == Algorithm::EdDSA && h.typ.as_deref() == Some("JWT"));
+        ensure!(h.alg == Algorithm::EdDSA && h.typ.as_deref() == Some(typ));
         let kid = h.kid.context("missing kid")?;
         let keys = get(self.http.get(format!("{}/oidc/jwks", self.issuer))).await?;
         let mut matches = keys["keys"]
@@ -158,6 +211,27 @@ impl Provider {
         v.leeway = 0;
         v.validate_nbf = true;
         let c = decode::<Value>(jwt, &DecodingKey::from_ed_components(x)?, &v)?.claims;
+        let iat = c["iat"].as_u64().context("iat")?;
+        let exp = c["exp"].as_u64().context("exp")?;
+        let time = now()?;
+        ensure!(
+            c["iss"] == self.issuer
+                && c["aud"] == self.client_id
+                && iat <= time
+                && time < exp
+                && exp - iat <= 300
+                && c["sid"]
+                    .as_str()
+                    .is_some_and(|s| !s.is_empty() && s.len() <= 256)
+                && c.get("azp").is_none_or(|a| a == &self.client_id)
+                && c.get("nbf")
+                    .is_none_or(|n| n.as_u64().is_some_and(|t| t <= time))
+        );
+        Ok(c)
+    }
+
+    async fn verify(&self, jwt: &str, nonce: &str) -> Result<(u64, String)> {
+        let c = self.signed(jwt, "JWT").await?;
         ensure!(
             c["sub"] == self.reader
                 && c["aud"] == self.client_id
@@ -185,7 +259,7 @@ impl Provider {
                 && exp - iat <= 300
                 && c["nbf"] == iat
         );
-        Ok(exp)
+        Ok((exp, c["sid"].as_str().context("sid")?.to_owned()))
     }
 
     pub async fn finish(&self, cb: Callback) -> Result<String> {
@@ -202,19 +276,21 @@ impl Provider {
                 && cb.code.len() == 43
                 && B64.decode(&cb.code)?.len() == 32
         );
-        let reply = get(self
-            .http
-            .post(format!("{}/oidc/token", self.issuer))
-            .form(&[
-                ("grant_type", "authorization_code"),
-                ("code", &cb.code),
-                ("client_id", &self.client_id),
-                ("redirect_uri", &self.callback),
-                ("code_verifier", &a.verifier),
-            ]))
-        .await?;
+        let mut form = vec![
+            ("grant_type", "authorization_code"),
+            ("code", &cb.code),
+            ("redirect_uri", &self.callback),
+            ("code_verifier", &a.verifier),
+        ];
+        let mut request = self.http.post(format!("{}/oidc/token", self.issuer));
+        if let Some(secret) = &self.secret {
+            request = request.basic_auth(&self.client_id, Some(secret));
+        } else {
+            form.push(("client_id", &self.client_id));
+        }
+        let reply = get(request.form(&form)).await?;
         ensure!(reply["token_type"] == "Bearer" && reply["scope"] == "openid");
-        let exp = self
+        let (exp, sid) = self
             .verify(reply["id_token"].as_str().context("id token")?, &a.nonce)
             .await?;
         let access = reply["access_token"].as_str().context("access")?;
@@ -222,11 +298,19 @@ impl Provider {
         let session = random();
         let time = now()?;
         let mut sessions = self.sessions.lock().await;
-        sessions.retain(|_, (_, end)| *end > time);
-        if sessions.len() >= 128 {
+        sessions.prune(time);
+        ensure!(time < exp && !sessions.notices.values().any(|(s, _)| *s == sid));
+        if sessions.live.len() >= 128 {
             bail!("session capacity")
         }
-        sessions.insert(session.clone(), (access.to_owned(), exp));
+        sessions.live.insert(
+            session.clone(),
+            Session {
+                token: access.to_owned(),
+                sid,
+                until: exp,
+            },
+        );
         Ok(session)
     }
 
@@ -240,17 +324,92 @@ impl Provider {
     }
 
     pub async fn active(&self, session: &str) -> bool {
-        let record = self.sessions.lock().await.get(session).cloned();
-        if let Some((access, exp)) = record {
-            if self.check(&access).await && now().is_ok_and(|t| t < exp) {
-                return true;
+        let record = self.sessions.lock().await.live.get(session).cloned();
+        if let Some(record) = record {
+            if self.check(&record.token).await && now().is_ok_and(|t| t < record.until) {
+                return self.sessions.lock().await.live.contains_key(session);
             }
-            self.logout(session).await;
+            self.sessions.lock().await.live.remove(session);
         }
         false
     }
 
     pub async fn logout(&self, session: &str) {
-        self.sessions.lock().await.remove(session);
+        let old = self.sessions.lock().await.live.remove(session);
+        if let (Some(s), Some(secret)) = (old, &self.secret) {
+            let _ = self
+                .http
+                .post(format!("{}/oidc/revoke", self.issuer))
+                .basic_auth(&self.client_id, Some(secret))
+                .form(&[("token", &s.token)])
+                .send()
+                .await;
+        }
+    }
+
+    async fn receive(&self, token: &str) -> Result<()> {
+        let c = self.signed(token, "logout+jwt").await?;
+        ensure!(
+            c.get("nonce").is_none()
+                && c["events"] == json!({"http://schemas.openid.net/event/backchannel-logout":{}})
+        );
+        let jti = c["jti"]
+            .as_str()
+            .filter(|s| !s.is_empty() && s.len() <= 256)
+            .context("jti")?;
+        let sub = c["sub"].as_str().filter(|s| !s.is_empty()).context("sub")?;
+        let sid = c["sid"].as_str().context("sid")?;
+        // Only this bound reader can have a session here.
+        if sub == self.reader {
+            self.sessions
+                .lock()
+                .await
+                .revoke(jti.into(), sid.into(), now()?)?;
+        }
+        Ok(())
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Notice {
+    logout_token: String,
+}
+
+pub async fn backchannel(
+    axum::extract::State(app): crate::Ctx,
+    axum::Form(form): axum::Form<Notice>,
+) -> crate::Status {
+    let Some(p) = app.provider.as_ref().filter(|p| p.secret.is_some()) else {
+        return crate::Status::NOT_FOUND;
+    };
+    match tokio::time::timeout(Duration::from_millis(2500), p.receive(&form.logout_token)).await {
+        Ok(Ok(())) => crate::Status::NO_CONTENT,
+        Ok(Err(_)) => crate::Status::BAD_REQUEST,
+        Err(_) => crate::Status::SERVICE_UNAVAILABLE,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn old_logout_is_idempotent_and_does_not_close_a_new_sid() {
+        let mut state = Sessions::default();
+        for sid in ["old", "new"] {
+            state.live.insert(
+                sid.into(),
+                Session {
+                    sid: sid.into(),
+                    until: 500,
+                    token: random(),
+                },
+            );
+        }
+        for t in [10, 11] {
+            state.revoke("notice".into(), "old".into(), t).unwrap();
+        }
+        assert!(state.revoke("notice".into(), "new".into(), 12).is_err());
+        assert!(!state.live.contains_key("old") && state.live.contains_key("new"));
     }
 }

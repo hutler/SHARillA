@@ -3,9 +3,10 @@ import assert from 'node:assert/strict'
 import {join,resolve} from 'node:path'
 import {pathToFileURL,fileURLToPath} from 'node:url'
 import {randomBytes,createHash,X509Certificate} from 'node:crypto'
-import {readFileSync} from 'node:fs'
+import {readFileSync,writeFileSync} from 'node:fs'
 import {execFileSync} from 'node:child_process'
 import {chromium} from 'playwright-core'
+import {endpoint,client as httpsClient} from './lan.mjs'
 import {launch,keyHeaders} from './service.mjs'
 
 test('PSina · extension manifest',{skip:!process.env.PSINA_LAB},async()=>{
@@ -15,7 +16,7 @@ test('PSina · extension manifest',{skip:!process.env.PSINA_LAB},async()=>{
   execFileSync(psina,['extension-check',manifest],{windowsHide:true})
 })
 
-test('PSina · native OIDC, browser MFA, read-only, global logout and offline owner',{skip:!process.env.PSINA_LAB},async()=>{
+for(const web of [false,true])test('PSina · '+(web?'web OIDC':'native OIDC')+', browser MFA, read-only, global logout and offline owner',{skip:!process.env.PSINA_LAB},async()=>{
   const lab=resolve(process.env.PSINA_LAB)
   const previous=process.cwd()
   process.chdir(lab)
@@ -29,20 +30,41 @@ test('PSina · native OIDC, browser MFA, read-only, global logout and offline ow
       const {seed,challenge}=(await account.post('setup',link)).body
       const password=randomBytes(32).toString('base64url')
       assert.equal((await account.post('activate',{...link,challenge,password,code:totp(seed)})).status,200)
-      const {client_id}=command('oidc-client','native','http://127.0.0.1/callback')
+      const lan=web?await endpoint():null
+      const {client_id,client_secret}=web
+        ?command('oidc-client','web',lan.origin+'/callback',lan.origin+'/backchannel')
+        :command('oidc-client','native','http://127.0.0.1/callback')
+      const flags=[]
+      if(web){
+        stage='disposable LAN web registration'
+        const dns='https://kb.studio.test:8443'
+        assert.ok(command('oidc-client','web',dns+'/callback',dns+'/backchannel').client_id)
+        const secret=join(db.root,'web.secret')
+        writeFileSync(secret,client_secret,{mode:0o600,flag:'wx'})
+        flags.push(...lan.args,'--tls-cert',join(db.root,'tls','cert.pem'),'--tls-key',join(db.root,'tls','key.pem'),
+          '--client-secret-file',secret)
+      }
+      const fetch=web?httpsClient(readFileSync(caFile)):globalThis.fetch
       const {rows:[{principal_id}]}=await db.migrator.query("SELECT principal_id FROM psina.local_accounts WHERE login='owner'")
       const cert=readFileSync(join(db.root,'tls','cert.pem'))
       const spki=createHash('sha256').update(new X509Certificate(cert).publicKey.export({format:'der',type:'spki'})).digest('base64')
       stage='start SHARillA'
-      const app=await launch(':memory:','--files',join(db.root,'attachment-test'),'--issuer',base,'--client',client_id,'--ca',caFile,'--reader',principal_id)
+      const app=await launch(':memory:','--files',join(db.root,'attachment-test'),'--issuer',base,'--client='+client_id,'--ca',caFile,'--reader',principal_id,...flags)
       let browser
       try{
+        if(web){
+          assert.equal(app.url,lan.origin)
+          const res=await fetch(app.url+'/backchannel',{method:'POST',
+            headers:{'Content-Type':'application/x-www-form-urlencoded'},body:'logout_token=invalid'})
+          assert.equal(res.status,400)
+        }
         const url=app.url+'/api/v1/pages'
         const publish=key=>fetch(url,{method:'POST',headers:{...keyHeaders(key),'Content-Type':'application/json'},
           body:JSON.stringify({title:'Проект',body:'Текст для читателя',base_revision:0})})
         assert.equal((await publish()).status,200)
         browser=await chromium.launch({channel:'chrome',headless:true,args:['--ignore-certificate-errors-spki-list='+spki,'--no-proxy-server']})
-        const page=await browser.newPage()
+        const context=await browser.newContext()
+        const page=await context.newPage()
         page.setDefaultTimeout(10000)
         const session=page.waitForResponse(r=>r.url()===app.url+'/auth/psina/finish',{timeout:25000}).catch(()=>null)
         stage='discovery and redirect'
@@ -121,11 +143,40 @@ test('PSina · native OIDC, browser MFA, read-only, global logout and offline ow
         const current=await (await fetch(url,{headers:keyHeaders()})).json()
         await create('tree',{action:'policy',id:old.pages[0].id,stamp:current.spaces.find(s=>s.id==='main').stamp,rule:{groups:null,psina:true}})
         assert.equal((await fetch(file,options)).status,200)
+        if(web){
+          stage='revoke one of two web grants'
+          const second=await context.newPage()
+          second.setDefaultTimeout(10000)
+          await second.goto(app.url)
+          const next=second.waitForResponse(r=>r.url()===app.url+'/auth/psina/finish').catch(()=>null)
+          await second.getByText('Войти через PSina').click()
+          stage='reauthorize via existing PSina cookie'
+          const res=await next
+          assert.equal(res?.status(),200)
+          const another=keyHeaders((await res.json()).session)
+          assert.equal((await fetch(file,{headers:another})).status,200)
+          assert.equal((await fetch(app.url+'/auth/logout',{method:'POST',headers:another})).status,204)
+          assert.equal((await fetch(file,{headers:another})).status,401)
+          assert.equal((await fetch(file,options)).status,200)
+          stage='verify one revoked grant'
+          const grants=await db.migrator.query('SELECT count(*)::int AS n FROM psina.oidc_grants WHERE revoked_at IS NOT NULL')
+          assert.equal(grants.rows[0].n,1)
+          await second.close()
+        }
         stage='logout'
         await page.goto(base+'/account')
         page.once('dialog',d=>d.accept())
         await page.locator('#logout-all').click()
         await page.locator('#guest').waitFor()
+        if(web){
+          stage='verify signed backchannel delivery'
+          for(let i=0;;i++){
+            const result=await db.migrator.query('SELECT count(*)::int AS n FROM psina.logout_queue WHERE ack_at IS NOT NULL')
+            if(result.rows[0].n===1)break
+            assert(i<110,'No logout acknowledgement')
+            await new Promise(resolve=>setTimeout(resolve,100))
+          }
+        }
         stage='deny old URL'
         assert.equal((await fetch(file,options)).status,401)
         assert.equal((await fetch(url+'/'+old.pages[0].id,{headers:keyHeaders(reader)})).status,401)

@@ -5,6 +5,7 @@
 
   type Scope={link_id:string,revision:number,assignment_id:string}
   type Review={local_agent_id:string,title:string,before:string,after:string,digest:string,draft_id:string,
+    smelter?:{project:string,path:string,attempt_id:string,sha256:string},
     basis:{task_id:string,task_revision:number,base_revision:number,agent_id:string}}
   let {api,scope,close}:{api:Api,scope:Scope,close:()=>void}=$props()
   const path='/api/v1/l2'
@@ -63,6 +64,10 @@
     <p>Задача {preview.basis.task_id} · v{preview.basis.task_revision}</p>
     <p>Поручение {scope.assignment_id}</p>
     <p>Агент SHARillA {preview.local_agent_id} · Агент POTaskUHA {preview.basis.agent_id}</p>
+    {#if preview.smelter}
+      <p>Smelter · {preview.smelter.project} · {preview.smelter.path} · попытка {preview.smelter.attempt_id}<br/>
+        SHA-256 <code>{preview.smelter.sha256}</code></p>
+    {/if}
     <Difference before={preview.before} after={preview.after}/>
     <div class="bar">
       <button onclick={()=>decide(false)}>Отклонить</button>

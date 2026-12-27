@@ -76,6 +76,8 @@ struct Grant {
     login: String,
     binding: String,
     basis: Basis,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    smelter: Option<smelter::Evidence>,
     challenge: Option<Challenge>,
     proposal: Option<Proposal>,
     decision: Option<Decision>,
@@ -134,6 +136,19 @@ impl Grant {
         }
         pair(db, b, &a.login)
     }
+    async fn evidence(&self, b: &Bridge, reviewer: Option<&str>) -> Api<Option<Value>> {
+        let Some(source) = &self.smelter else {
+            return Ok(None);
+        };
+        let reader = b.cfg.smelter.as_ref().ok_or(HIDDEN)?;
+        let s = &self.basis;
+        let request = json!({
+            "project_id":s.project_id,"task_id":s.task_id,"task_revision":s.task_revision,
+            "assignment_id":s.assignment_id,"agent_id":s.agent_id,
+            "owner":self.login,"reviewer":reviewer,"smelter":source
+        });
+        reader.check(source, request).await.map(Some)
+    }
     fn challenge(&self) -> Api<&Challenge> {
         self.challenge.as_ref().ok_or(HIDDEN.into())
     }
@@ -142,6 +157,9 @@ impl Grant {
         let fields = v.as_object_mut().ok_or(BAD)?;
         fields.remove("generation");
         if prepare {
+            if fields.remove("smelter") != self.smelter.as_ref().map(|s| json!(s.reference)) {
+                return Err(HIDDEN.into());
+            }
             for k in ["patch", "attestation", "challenge_id"] {
                 fields.remove(k);
             }
@@ -232,6 +250,20 @@ pub async fn agent(
     }
     let token = hash(raw);
     let (grant, p) = inspect(&app, &b, &token).await?;
+    if op == "smelter" {
+        let s = &grant.basis;
+        let evidence = grant.smelter.as_ref().ok_or(HIDDEN)?;
+        if data != json!(evidence.reference) {
+            return Err(HIDDEN.into());
+        }
+        let task = local::preview(&b, &p, &s.task_id, "manage").await?;
+        if task["revision"] != s.task_revision {
+            return Err(CONFLICT.into());
+        }
+        let result = grant.evidence(&b, None).await?.ok_or(HIDDEN)?;
+        inspect(&app, &b, &token).await?;
+        return Ok(Json(result));
+    }
     if op == "read" || op == "challenge" {
         let s = &grant.basis;
         let check = if op == "read" {
@@ -294,11 +326,17 @@ pub async fn agent(
     let fingerprint = hash(&data.to_string());
     let proof = id(&data, "attestation")?.to_owned();
     if let Some(reply) = replay(&grant, &key, &fingerprint)? {
+        if grant.smelter.is_some() {
+            grant.evidence(&b, None).await?;
+            inspect(&app, &b, &token).await?;
+        }
         return Ok(reply);
     }
     if ch.until <= now() {
         return Err(HIDDEN.into());
     }
+    grant.evidence(&b, None).await?;
+    // Check the lease after the potentially slow package verification.
     let attempt_ref = grant.attempt(&b, &p, Some(proof)).await?;
     app.db(move |db| {
         let tx = db.transaction()?;
@@ -356,6 +394,7 @@ pub enum Human {
     Grant {
         basis: Basis,
         ttl: i64,
+        smelter: Option<Box<smelter::Evidence>>,
     },
     Revoke {
         grant_id: String,
@@ -417,7 +456,11 @@ pub async fn human(State(app): Ctx, h: HeaderMap, Json(action): Json<Human>) -> 
             })
             .await
         }
-        Human::Grant { basis, ttl } => {
+        Human::Grant {
+            basis,
+            ttl,
+            smelter,
+        } => {
             if !(1..=86400).contains(&ttl)
                 || !identifier(&basis.agent_id)
                 || !identifier(&basis.assignment_id)
@@ -441,6 +484,7 @@ pub async fn human(State(app): Ctx, h: HeaderMap, Json(action): Json<Human>) -> 
                         login: a.login,
                         binding: p.binding.clone(),
                         basis,
+                        smelter: smelter.map(|s| *s),
                         challenge: None,
                         proposal: None,
                         decision: None,
@@ -453,6 +497,7 @@ pub async fn human(State(app): Ctx, h: HeaderMap, Json(action): Json<Human>) -> 
             if task["revision"] != g.basis.task_revision {
                 return Err(CONFLICT.into());
             }
+            g.evidence(&b, None).await?;
             app.authorized(&h, move |db, a| {
                 if stops != b.l2_stops.load(Ordering::SeqCst)
                     || !enabled(db, &b)?
@@ -491,7 +536,7 @@ pub async fn human(State(app): Ctx, h: HeaderMap, Json(action): Json<Human>) -> 
             assignment_id,
         } => {
             let prior = b.clone();
-            let (g, p) = app
+            let (g, p, reviewer) = app
                 .clone()
                 .authorized(&h, move |db, a| {
                     let g =
@@ -500,9 +545,10 @@ pub async fn human(State(app): Ctx, h: HeaderMap, Json(action): Json<Human>) -> 
                         return Err(CONFLICT.into());
                     }
                     let p = g.reviewer(db, &prior, &a)?;
-                    Ok((g, p))
+                    Ok((g, p, a.login))
                 })
                 .await?;
+            g.evidence(&b, Some(&reviewer)).await?;
             g.attempt(&b, &p, None).await?;
             app.authorized(&h, move |db, a| {
                 let g = Grant::fetch(db,&b,&g.id,false)?;
@@ -511,10 +557,12 @@ pub async fn human(State(app): Ctx, h: HeaderMap, Json(action): Json<Human>) -> 
                 }
                 let page = store::read(db,&g.basis.page_id)?.ok_or(HIDDEN)?;
                 let saved = g.proposal.ok_or(HIDDEN)?;
-                Ok(Json(json!({
+                let mut reply=json!({
                     "draft_id":g.id, "local_agent_id":g.local_agent_id, "basis":g.basis,
                     "before":page.body, "after":saved.patch, "digest":saved.digest, "title":page.title
-                })))
+                });
+                if let Some(source)=g.smelter{reply["smelter"]=json!(source.reference)}
+                Ok(Json(reply))
             }).await
         }
         Human::Decide {
@@ -524,7 +572,7 @@ pub async fn human(State(app): Ctx, h: HeaderMap, Json(action): Json<Human>) -> 
         } => {
             let key = retry(&h)?;
             let prior = b.clone();
-            let (g, p) = app
+            let (g, p, reviewer) = app
                 .clone()
                 .authorized(&h, move |db, a| {
                     let g = Grant::fetch(db, &prior, &draft_id, false)?;
@@ -532,9 +580,10 @@ pub async fn human(State(app): Ctx, h: HeaderMap, Json(action): Json<Human>) -> 
                     if g.proposal.as_ref().ok_or(HIDDEN)?.digest != digest {
                         return Err(CONFLICT.into());
                     }
-                    Ok((g, p))
+                    Ok((g, p, a.login))
                 })
                 .await?;
+            g.evidence(&b, Some(&reviewer)).await?;
             g.attempt(&b, &p, None).await?;
             app.authorized(&h, move |db, a| {
                 let mut g = Grant::fetch(db, &b, &g.id, false)?;

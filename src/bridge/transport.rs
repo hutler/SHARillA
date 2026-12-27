@@ -36,8 +36,12 @@ pub struct Channel {
 }
 impl Bridge {
     pub fn load(root: PathBuf) -> Result<Self> {
-        let cfg: Config = serde_json::from_slice(&std::fs::read(root.join("bridge.json"))?)?;
+        let mut cfg: Config = serde_json::from_slice(&std::fs::read(root.join("bridge.json"))?)?;
         cfg.validate()?;
+        if let Some(reader) = cfg.smelter.as_mut() {
+            ensure!(cfg.l2, "Smelter evidence requires L2");
+            reader.init(&root)?;
+        }
         let cert = CertificateDer::from_pem_file(root.join("cert.pem"))?;
         let peer = CertificateDer::from_pem_file(root.join("peer.pem"))?;
         let key = PrivateKeyDer::from_pem_file(root.join("key.pem"))?;

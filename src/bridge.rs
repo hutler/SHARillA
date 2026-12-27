@@ -1,6 +1,7 @@
 //! Local, opt-in T147 bridge. Inbound RPC never issues an outbound RPC.
 pub mod l2;
 mod local;
+mod smelter;
 mod transport;
 use crate::{
     Api, Ctx, Shared, Status,
@@ -47,6 +48,8 @@ struct Config {
     epoch: String,
     #[serde(default)]
     l2: bool,
+    #[serde(default)]
+    smelter: Option<smelter::Reader>,
     listen: SocketAddr,
     peer: SocketAddr,
 }

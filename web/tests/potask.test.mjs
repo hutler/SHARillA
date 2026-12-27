@@ -8,6 +8,8 @@ import {pathToFileURL} from 'node:url'
 import {readFileSync,writeFileSync,mkdirSync,copyFileSync} from 'node:fs'
 import {pauseBridge} from './l2-stop.mjs'
 import {checkA14} from './article-link.mjs'
+import {withBuild} from './smelter-lab.mjs'
+import {checkSmelter,installEvidence} from './smelter-check.mjs'
 import {checkL2} from './l2.mjs'
 import {postgres} from './postgres.mjs'
 import {chromium} from 'playwright-core'
@@ -25,14 +27,16 @@ async function port(){
 }
 
 for(const scenario of [
+  ...(process.env.SMELTER_LAB?['T164 · pinned L2, real Smelter package, tracker evidence and F14 revocation']:[]),
   'T147 · real tracker mTLS, two pairs, handoff retries, pinned and live links, revocation',
   'L2 · stop and revoke during live calls, separate reviewer, persistent disable',
   'T155 · real tracker SDK, L2 proposal, human review and replay',
   'A14 · link from article, exact current task key, pinned and live, stale review and revocation'
 ])test(scenario,
-  {skip:!process.env.POTASK_LAB,timeout:120000},async t=>{
+  {skip:!process.env.POTASK_LAB,timeout:scenario.startsWith('T164')?360000:120000},async t=>{
+    const sm=scenario.startsWith('T164')
     const stop=scenario.startsWith('L2')
-    const l2=stop||scenario.startsWith('T155')
+    const l2=sm||stop||scenario.startsWith('T155')
     const lab=resolve(process.env.POTASK_LAB)
     const previous=process.argv[2]
     process.argv[2]=join(lab,'target/debug',process.platform==='win32'?'potask.exe':'potask')
@@ -40,14 +44,15 @@ for(const scenario of [
     if(previous)process.argv[2]=previous
     else process.argv.length=2
     const {withProject,get,post,stopChild,cli,local,startServer}=tracker
-    await withProject(async({base,p,owner,editor})=>{
+    const exercise=async build=>withProject(async({base,p,owner,editor})=>{
       const {temp,root}=tracker
       const pairing=base+'/knowledge/pairing'
       const invite=await post(base+'/members',owner,{username:'observer',role:'viewer'})
       const viewer=await post('/auth/activate',null,{username:'observer',password:randomUUID(),code:invite.code})
-      const task=await post(base+'/tasks',editor.token,{title:'Release',description:'DO NOT SHARE'})
+      let task=await post(base+'/tasks',sm?owner:editor.token,{
+        ...(sm?{type:'bug',qa_required:true,qa_profile:'logic'}:{}),title:'Release',description:'DO NOT SHARE'})
       const links=base+'/tasks/'+task.id+'/knowledge'
-      const revision=task.revision
+      let revision=task.revision
       const here=join(temp,'studio'),there=join(root,'sharilla')
       await stopChild(tracker.server)
       for(const path of [here,join(temp,'tide')])cli([...local(path),'init'])
@@ -60,11 +65,14 @@ for(const scenario of [
         version:1,mode:l2?'drafts':'links',installation_id:'tide',peer_id:'studio',epoch:'one',listen:peer,
         origin:'https://'+listen,web_origin:'https://studio.invalid',projects:{[p.id]:'main'}
       }))
+      const source=sm?await installEvidence({build,tracker,base,p,task,owner,here,temp,root,t}):null
       const gate=stop?await pauseBridge(t,peer):null
       writeFileSync(join(here,'bridge.json'),JSON.stringify({
+        ...(sm?{smelter:{port:source.port,instance_id:'ci',project:'tide'}}:{}),
         installation_id:'studio',peer_id:'tide',project_id:p.id,space_id:'main',epoch:'one',listen,peer:gate?.address??peer,l2
       }))
       await startServer()
+      if(sm){task=await source.sync();revision=task.revision}
       const db=join(temp,'knowledge.db')
       let browser,cluster
       let app=await launch(db,'--potask',here)
@@ -221,6 +229,8 @@ for(const scenario of [
           await membership('maria',true)
           const issuer=await login('maria')
           await pair({token:owner},issuer,a)
+          if(sm)return await checkSmelter({build,source,lab,tracker,base,p,task,owner,issuer,reviewer:a,
+            api,doc,path,link:await add('pinned',2),signIn,membership})
           await checkL2({lab,tracker,app,base,p,task,links,owner,editor,issuer,reviewer:a,
             api,doc,path,live,signIn,wire,membership,gate,login,async restart(){
               await app.stop()
@@ -252,4 +262,6 @@ for(const scenario of [
         assert.equal((await api(path,a)).revision,2)
       }finally{await browser?.close();await app.stop();cluster?.stop()}
     })
+    if(sm)await withBuild(exercise)
+    else await exercise()
   })

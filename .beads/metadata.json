@@ -1,0 +1,7 @@
+{
+  "database": "dolt",
+  "backend": "dolt",
+  "dolt_mode": "embedded",
+  "dolt_database": "SHARillA",
+  "project_id": "22dab644-9864-4608-b242-7ebd60638b67"
+}

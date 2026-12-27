@@ -31,7 +31,7 @@ pub struct Entry {
 pub fn list(db: &Connection) -> anyhow::Result<Vec<Entry>> {
     db.collect(
         "SELECT p.id,p.revision,p.title FROM pages p
-        JOIN (SELECT id,MAX(revision) AS revision FROM pages GROUP BY id)
+        JOIN (SELECT id,MAX(revision) AS revision FROM pages GROUP BY id) AS latest
         USING(id,revision) ORDER BY p.rowid DESC",
         &[],
         |r| {

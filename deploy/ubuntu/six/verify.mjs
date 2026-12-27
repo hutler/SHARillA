@@ -68,15 +68,24 @@ await withAccounts(async lab=>{
     const reply=await finish
     assert.equal(reply.status(),200)
     const {session}=await reply.json()
-    const access=()=>page.evaluate(async key=>(await fetch('/api/v1/pages',
+    const probePage=await context.newPage()
+    await probePage.goto(origin)
+    await probePage.bringToFront()
+    const access=()=>probePage.evaluate(async key=>(await fetch('/api/v1/pages',
       {headers:{Authorization:'Bearer '+key}})).status,session)
     assert.equal(await access(),200)
-    const accountPage=await context.newPage()
+    // The issuer stores its CSRF value in the original sign-in tab.
+    const accountPage=page
+    await accountPage.bringToFront()
     await accountPage.goto(issuer+'/account')
     accountPage.once('dialog',d=>d.accept())
-    const logout=accountPage.waitForResponse(r=>r.url()===issuer+'/auth/logout-all')
-    await accountPage.locator('main:not([aria-busy]) #logout-all').click()
-    assert.equal((await logout).status(),200)
+    await accountPage.locator('main:not([aria-busy]) #logout-all').waitFor()
+    const [logout]=await Promise.all([
+      accountPage.waitForResponse(r=>r.url()===issuer+'/auth/logout-all'&&r.request().method()==='POST'),
+      accountPage.locator('#logout-all').click()
+    ])
+    assert.equal(logout.status(),200)
+    await accountPage.locator('#guest').waitFor()
     for(let i=0;;i++){
       const {rows:[row]}=await db.migrator.query(
         'SELECT count(ack_at)::int AS n FROM psina.logout_queue JOIN psina.oidc_grants USING(sid) WHERE client_id=$1',[reg.client_id])

@@ -1,4 +1,4 @@
-use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 
 #[derive(Serialize, Debug)]
@@ -19,9 +19,9 @@ pub struct Edit {
 
 #[derive(Serialize)]
 pub struct Entry {
-    id: String,
-    revision: i64,
-    title: String,
+    pub id: String,
+    pub revision: i64,
+    pub title: String,
 }
 
 pub fn init(db: &Connection) -> rusqlite::Result<()> {
@@ -67,8 +67,7 @@ pub fn read(db: &Connection, id: &str) -> rusqlite::Result<Option<Page>> {
 }
 
 // Keep the comparison and insert in one write transaction, even across processes.
-pub fn save(db: &mut Connection, id: String, edit: Edit) -> rusqlite::Result<Option<Page>> {
-    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+pub fn save(tx: &rusqlite::Transaction, id: String, edit: Edit) -> rusqlite::Result<Option<Page>> {
     let latest: i64 = tx.query_row(
         "SELECT COALESCE(MAX(revision),0) FROM pages WHERE id=?1",
         [&id],
@@ -87,8 +86,34 @@ pub fn save(db: &mut Connection, id: String, edit: Edit) -> rusqlite::Result<Opt
         "INSERT INTO pages(id,revision,title,body) VALUES(?1,?2,?3,?4)",
         params![page.id, page.revision, page.title, page.body],
     )?;
-    tx.commit()?;
     Ok(Some(page))
+}
+
+pub fn history(db: &Connection, id: &str) -> rusqlite::Result<Vec<Entry>> {
+    db.prepare("SELECT id,revision,title FROM pages WHERE id=? ORDER BY revision DESC")?
+        .query_map([id], |r| {
+            Ok(Entry {
+                id: r.get(0)?,
+                revision: r.get(1)?,
+                title: r.get(2)?,
+            })
+        })?
+        .collect()
+}
+pub fn version(db: &Connection, id: &str, rev: i64) -> rusqlite::Result<Option<Page>> {
+    db.query_row(
+        "SELECT id,revision,title,body FROM pages WHERE id=? AND revision=?",
+        params![id, rev],
+        |r| {
+            Ok(Page {
+                id: r.get(0)?,
+                revision: r.get(1)?,
+                title: r.get(2)?,
+                body: r.get(3)?,
+            })
+        },
+    )
+    .optional()
 }
 
 #[cfg(test)]
@@ -103,9 +128,11 @@ mod tests {
             body: body.into(),
             base_revision,
         };
-        assert!(save(&mut db, "a".into(), edit(0, "first"))?.is_some());
-        assert!(save(&mut db, "a".into(), edit(1, "second"))?.is_some());
-        assert!(save(&mut db, "a".into(), edit(1, "stale"))?.is_none());
+        let tx = db.transaction()?;
+        assert!(save(&tx, "a".into(), edit(0, "first"))?.is_some());
+        assert!(save(&tx, "a".into(), edit(1, "second"))?.is_some());
+        assert!(save(&tx, "a".into(), edit(1, "stale"))?.is_none());
+        tx.commit()?;
         assert_eq!(list(&db)?.len(), 1);
         assert_eq!(read(&db, "a")?.unwrap().body, "second");
         assert_eq!(

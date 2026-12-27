@@ -1,6 +1,6 @@
 [package]
 name = "sharilla"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 license-file = "LICENSE"
 publish = false
@@ -10,6 +10,7 @@ resolver = "3"
 exclude = ["psina-lab"]
 
 [dependencies]
+argon2 = "0.5.3"
 anyhow = "1"
 axum = "0.8"
 base64 = "0.22"
@@ -25,3 +26,9 @@ tokio = { version = "1", features = ["macros","net","rt-multi-thread","signal"] 
 
 [profile.dev]
 debug = 0
+
+[profile.dev.package.argon2]
+opt-level = 3
+
+[profile.dev.package.blake2]
+opt-level = 3

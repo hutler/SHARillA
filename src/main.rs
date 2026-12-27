@@ -1,4 +1,5 @@
 #![forbid(unsafe_code)]
+mod access;
 mod psina;
 mod store;
 
@@ -37,87 +38,202 @@ struct Options {
 struct App {
     store: Mutex<rusqlite::Connection>,
     owner: String,
+    dummy: String,
     provider: Option<psina::Provider>,
 }
 type Shared = Arc<App>;
-type Api<T> = Result<T, Status>;
+#[derive(Debug)]
+struct Failure(Status);
+impl From<Status> for Failure {
+    fn from(s: Status) -> Self {
+        Self(s)
+    }
+}
+impl From<rusqlite::Error> for Failure {
+    fn from(_: rusqlite::Error) -> Self {
+        Self(Status::INTERNAL_SERVER_ERROR)
+    }
+}
+impl IntoResponse for Failure {
+    fn into_response(self) -> Response {
+        self.0.into_response()
+    }
+}
+type Api<T> = Result<T, Failure>;
 type Ctx = State<Shared>;
 
 fn bearer(h: &HeaderMap) -> Api<&str> {
     h.get(header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
         .and_then(|s| s.strip_prefix("Bearer "))
-        .ok_or(Status::UNAUTHORIZED)
+        .ok_or(Failure(Status::UNAUTHORIZED))
 }
 
 impl App {
-    async fn owner(&self, h: &HeaderMap) -> Api<bool> {
-        let key = bearer(h)?;
-        if key == self.owner {
-            return Ok(true);
-        }
-        if let Some(p) = &self.provider
-            && p.active(key).await
-        {
-            return Ok(false);
-        }
-        Err(Status::UNAUTHORIZED)
-    }
-
-    async fn query<T: Send + 'static>(
+    async fn db<T: Send + 'static>(
         self: Arc<Self>,
-        f: impl FnOnce(&mut rusqlite::Connection) -> rusqlite::Result<T> + Send + 'static,
-    ) -> Api<Json<T>> {
+        f: impl FnOnce(&mut rusqlite::Connection) -> Api<T> + Send + 'static,
+    ) -> Api<T> {
         tokio::task::spawn_blocking(move || {
             let mut db = self
                 .store
                 .lock()
                 .map_err(|_| Status::INTERNAL_SERVER_ERROR)?;
             f(&mut db)
-                .map(Json)
-                .map_err(|_| Status::INTERNAL_SERVER_ERROR)
         })
         .await
         .map_err(|_| Status::INTERNAL_SERVER_ERROR)?
     }
-}
 
-async fn list(State(app): Ctx, h: HeaderMap) -> Api<Json<Value>> {
-    let write = app.owner(&h).await?;
-    app.query(move |db| Ok(json!({"write":write,"pages":store::list(db)?})))
+    async fn authorized<T: Send + 'static>(
+        self: Arc<Self>,
+        h: &HeaderMap,
+        f: impl FnOnce(&rusqlite::Transaction, access::Access) -> Api<T> + Send + 'static,
+    ) -> Api<T> {
+        let key = bearer(h)?;
+        let identity = if key == self.owner {
+            access::Identity::Owner
+        } else if key.starts_with("local.") {
+            access::Identity::Local(key.to_owned())
+        } else if let Some(p) = &self.provider
+            && p.active(key).await
+        {
+            access::Identity::Psina
+        } else {
+            return Err(Status::UNAUTHORIZED.into());
+        };
+        self.db(move |db| {
+            // Resolve membership and grants in the same snapshot as the operation.
+            let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            let who = identity.resolve(&tx)?;
+            let result = f(&tx, who)?;
+            tx.commit()?;
+            Ok(result)
+        })
         .await
+    }
 }
 
+#[derive(serde::Deserialize, Default)]
+struct Filter {
+    q: Option<String>,
+}
+
+async fn list(
+    State(app): Ctx,
+    h: HeaderMap,
+    axum::extract::Query(filter): axum::extract::Query<Filter>,
+) -> Api<Json<Value>> {
+    app.authorized(&h, move |db, a| {
+        let mut data = a.info();
+        let needle = filter.q.unwrap_or_default().to_lowercase();
+        let pages: Vec<_> = store::list(db)?
+            .into_iter()
+            .filter(|p| a.sees(&p.id) && p.title.to_lowercase().contains(&needle))
+            .collect();
+        data["pages"] = json!(pages);
+        Ok(Json(data))
+    })
+    .await
+}
 async fn read(State(app): Ctx, h: HeaderMap, Path(id): Path<String>) -> Api<Json<store::Page>> {
-    app.owner(&h).await?;
-    app.query(move |db| store::read(db, &id))
-        .await?
-        .0
-        .map(Json)
-        .ok_or(Status::NOT_FOUND)
+    app.authorized(&h, move |db, a| {
+        if !a.sees(&id) {
+            return Err(Status::NOT_FOUND.into());
+        }
+        let page = store::read(db, &id)?.ok_or(Status::NOT_FOUND)?;
+        if a.role == "operator" {
+            access::audit(db, &a.login, "read", &id, &page.revision.to_string())?
+        }
+        Ok(Json(page))
+    })
+    .await
 }
 
+async fn history(
+    State(app): Ctx,
+    h: HeaderMap,
+    Path(id): Path<String>,
+) -> Api<Json<Vec<store::Entry>>> {
+    app.authorized(&h, move |db, a| {
+        if !a.history() {
+            return Err(Status::NOT_FOUND.into());
+        }
+        let rows = store::history(db, &id)?;
+        if rows.is_empty() {
+            return Err(Status::NOT_FOUND.into());
+        }
+        Ok(Json(rows))
+    })
+    .await
+}
+async fn version(
+    State(app): Ctx,
+    h: HeaderMap,
+    Path((id, rev)): Path<(String, i64)>,
+) -> Api<Json<store::Page>> {
+    app.authorized(&h, move |db, a| {
+        if !a.history() {
+            return Err(Status::NOT_FOUND.into());
+        }
+        Ok(Json(
+            store::version(db, &id, rev)?.ok_or(Status::NOT_FOUND)?,
+        ))
+    })
+    .await
+}
+async fn export(State(app): Ctx, h: HeaderMap, Path(id): Path<String>) -> Api<Response> {
+    app.authorized(&h, move |db, a| {
+        if !a.history() {
+            return Err(Status::NOT_FOUND.into());
+        }
+        let p = store::read(db, &id)?.ok_or(Status::NOT_FOUND)?;
+        Ok((
+            [
+                (header::CONTENT_TYPE, "text/markdown; charset=utf-8"),
+                (header::CONTENT_DISPOSITION, "attachment; filename=page.md"),
+            ],
+            p.body,
+        )
+            .into_response())
+    })
+    .await
+}
+async fn diagnostics(State(app): Ctx, h: HeaderMap) -> Api<Json<Value>> {
+    let enabled = app.provider.is_some();
+    app.authorized(&h, move |db, a| {
+        if !matches!(a.role, "operator" | "owner") {
+            return Err(Status::FORBIDDEN.into());
+        }
+        let sqlite: String = db.query_row("SELECT sqlite_version()", [], |r| r.get(0))?;
+        Ok(Json(
+            json!({"version":env!("CARGO_PKG_VERSION"),"sqlite":sqlite,"psina":enabled}),
+        ))
+    })
+    .await
+}
 async fn save(
     app: Shared,
     h: HeaderMap,
     id: Option<String>,
     edit: store::Edit,
 ) -> Api<Json<store::Page>> {
-    if !app.owner(&h).await? {
-        return Err(Status::FORBIDDEN);
-    }
-    if edit.title.trim().is_empty()
-        || edit.title.chars().count() > 180
-        || edit.base_revision < 0
-        || (edit.base_revision == 0) != id.is_none()
-    {
-        return Err(Status::BAD_REQUEST);
-    }
-    app.query(move |db| store::save(db, id.unwrap_or_else(psina::random), edit))
-        .await?
-        .0
-        .map(Json)
-        .ok_or(Status::CONFLICT)
+    app.authorized(&h, move |db, a| {
+        if !a.write {
+            return Err(Status::FORBIDDEN.into());
+        }
+        if edit.title.trim().is_empty()
+            || edit.title.chars().count() > 180
+            || edit.base_revision < 0
+            || (edit.base_revision == 0) != id.is_none()
+        {
+            return Err(Status::BAD_REQUEST.into());
+        }
+        let p = store::save(db, id.unwrap_or_else(psina::random), edit)?.ok_or(Status::CONFLICT)?;
+        access::audit(db, &a.login, "publish", &p.id, &p.revision.to_string())?;
+        Ok(Json(p))
+    })
+    .await
 }
 async fn update(
     State(app): Ctx,
@@ -142,7 +258,7 @@ async fn start(State(app): Ctx) -> Api<Json<Value>> {
         .start()
         .await
         .map(Json)
-        .map_err(|_| Status::BAD_GATEWAY)
+        .map_err(|_| Failure(Status::BAD_GATEWAY))
 }
 async fn finish(State(app): Ctx, Json(cb): Json<psina::Callback>) -> Api<Json<Value>> {
     let session = app
@@ -155,8 +271,11 @@ async fn finish(State(app): Ctx, Json(cb): Json<psina::Callback>) -> Api<Json<Va
     Ok(Json(json!({"session":session})))
 }
 async fn logout(State(app): Ctx, h: HeaderMap) -> Api<Status> {
-    if let Some(p) = &app.provider {
-        p.logout(bearer(&h)?).await
+    let token = bearer(&h)?.to_owned();
+    if token.starts_with("local.") {
+        app.db(move |db| access::logout(db, &token)).await?
+    } else if let Some(p) = &app.provider {
+        p.logout(&token).await
     }
     Ok(Status::NO_CONTENT)
 }
@@ -220,10 +339,14 @@ async fn main() -> Result<()> {
     };
     let db = rusqlite::Connection::open(o.db)?;
     store::init(&db)?;
+    access::init(&db).map_err(|_| anyhow::anyhow!("Cannot initialise local accounts"))?;
+    let dummy =
+        access::dummy().map_err(|_| anyhow::anyhow!("Cannot initialise password hashing"))?;
     let enabled = provider.is_some();
     let state = Arc::new(App {
         store: Mutex::new(db),
         owner,
+        dummy,
         provider,
     });
     let index = || async { Html(include_str!("../web/dist/index.html")) };
@@ -254,6 +377,12 @@ async fn main() -> Result<()> {
         )
         .route("/api/v1/pages", get(list).post(create))
         .route("/api/v1/pages/{id}", get(read).merge(put(update)))
+        .route("/api/v1/pages/{id}/history", get(history))
+        .route("/api/v1/pages/{id}/revisions/{rev}", get(version))
+        .route("/api/v1/pages/{id}/export", get(export))
+        .route("/api/v1/diagnostics", get(diagnostics))
+        .route("/api/v1/admin", get(access::dashboard).post(access::change))
+        .route("/auth/local", post(access::login))
         .route("/auth/psina/start", post(start))
         .route("/auth/psina/finish", post(finish))
         .route("/auth/logout", post(logout))

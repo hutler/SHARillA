@@ -57,6 +57,10 @@ test('PSina · manifest, browser MFA, read-only, global logout and offline owner
         assert.equal((await publish(reader)).status,403)
         const old=await (await fetch(url,{headers:keyHeaders(reader)})).json()
         assert.equal(old.pages.length,1)
+        for(const suffix of ['history','export','revisions/1']){
+          assert.equal((await fetch(url+'/'+old.pages[0].id+'/'+suffix,{headers:keyHeaders(reader)})).status,404)
+        }
+        assert.equal((await fetch(app.url+'/api/v1/admin',{headers:keyHeaders(reader)})).status,403)
         stage='logout'
         await page.goto(base+'/account')
         page.once('dialog',d=>d.accept())

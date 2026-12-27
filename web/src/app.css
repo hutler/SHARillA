@@ -30,3 +30,12 @@ th,td{border:1px solid #d5dfdd;padding:8px}
 blockquote{border-left:3px solid #22826d;padding-left:16px;margin-left:0}
 [role=alert]{color:#a53621}
 @media(max-width:720px){.shell{display:block}aside{padding:16px}.brand{margin-bottom:8px}nav{max-height:160px;overflow:auto}.welcome section{padding:26px}}
+
+.switcher,.tools{display:flex;flex-wrap:wrap;gap:8px;align-items:center}
+.switcher{background:#edf4f2;border-radius:10px;padding:4px;margin:0 0 20px}
+.switcher button{margin:0;flex:1;background:transparent;border-color:transparent}
+.switcher button.current{background:white;color:#155f4c;box-shadow:0 1px 5px #16302b15}
+.bar,.tools,header{flex-wrap:wrap}
+.diagnostics,.versions{background:#edf4f2;color:#25564b;border-radius:12px;padding:16px;margin:12px 0}
+.versions button{margin:3px;overflow-wrap:anywhere}
+nav button:disabled{opacity:.55}

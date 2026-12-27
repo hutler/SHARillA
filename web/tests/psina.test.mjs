@@ -1,0 +1,77 @@
+import {test} from 'node:test'
+import assert from 'node:assert/strict'
+import {join,resolve} from 'node:path'
+import {pathToFileURL,fileURLToPath} from 'node:url'
+import {randomBytes,createHash,X509Certificate} from 'node:crypto'
+import {readFileSync} from 'node:fs'
+import {execFileSync} from 'node:child_process'
+import {chromium} from 'playwright-core'
+import {launch,keyHeaders} from './service.mjs'
+
+test('PSina · manifest, browser MFA, read-only, global logout and offline owner',{skip:!process.env.PSINA_LAB},async()=>{
+  const lab=resolve(process.env.PSINA_LAB)
+  const manifest=fileURLToPath(new URL('../../integrations/psina/manifest.json',import.meta.url))
+  const psina=join(lab,'target/debug',process.platform==='win32'?'psina.exe':'psina')
+  execFileSync(psina,['extension-check',manifest],{windowsHide:true})
+  process.chdir(lab)
+  const {withAccounts,totp}=await import(pathToFileURL(join(lab,'scripts/account-lab.mjs')))
+  let stage='start PSina'
+  try{
+    await withAccounts(async({db,base,caFile,command,bootstrap,client,shutdown})=>{
+      stage='account'
+      const account=client()
+      const link={studio:'tide',login:'owner',token:bootstrap('tide','owner')}
+      const {seed,challenge}=(await account.post('setup',link)).body
+      const password=randomBytes(32).toString('base64url')
+      assert.equal((await account.post('activate',{...link,challenge,password,code:totp(seed)})).status,200)
+      const {client_id}=command('oidc-client','native','http://127.0.0.1/callback')
+      const {rows:[{principal_id}]}=await db.migrator.query("SELECT principal_id FROM psina.local_accounts WHERE login='owner'")
+      const cert=readFileSync(join(db.root,'tls','cert.pem'))
+      const spki=createHash('sha256').update(new X509Certificate(cert).publicKey.export({format:'der',type:'spki'})).digest('base64')
+      stage='start SHARillA'
+      const app=await launch(':memory:','--issuer',base,'--client',client_id,'--ca',caFile,'--reader',principal_id)
+      let browser
+      try{
+        const url=app.url+'/api/v1/pages'
+        const publish=key=>fetch(url,{method:'POST',headers:{...keyHeaders(key),'Content-Type':'application/json'},
+          body:JSON.stringify({title:'Проект',body:'Текст для читателя',base_revision:0})})
+        assert.equal((await publish()).status,200)
+        browser=await chromium.launch({channel:'chrome',headless:true,args:['--ignore-certificate-errors-spki-list='+spki,'--no-proxy-server']})
+        const page=await browser.newPage()
+        page.setDefaultTimeout(10000)
+        const session=page.waitForResponse(r=>r.url()===app.url+'/auth/psina/finish',{timeout:25000}).catch(()=>null)
+        stage='discovery and redirect'
+        await page.goto(app.url)
+        await page.getByText('Войти через PSina').click()
+        stage='PSina MFA'
+        for(const [name,text] of Object.entries({login:link.login,password,code:totp(seed,1)})){
+          await page.locator('#access [name='+name+']').fill(text)
+        }
+        await page.locator('#submit').click()
+        stage='verify code, ID token, userinfo'
+        const response=await session
+        assert.equal(response?.status(),200)
+        const {session:reader}=await response.json()
+        stage='read and deny writes'
+        await page.getByText('Текст для читателя').waitFor()
+        assert.equal((await publish(reader)).status,403)
+        const old=await (await fetch(url,{headers:keyHeaders(reader)})).json()
+        assert.equal(old.pages.length,1)
+        stage='logout'
+        await page.goto(base+'/account')
+        page.once('dialog',d=>d.accept())
+        await page.locator('#logout-all').click()
+        await page.locator('#guest').waitFor()
+        stage='deny old URL'
+        assert.equal((await fetch(url+'/'+old.pages[0].id,{headers:keyHeaders(reader)})).status,401)
+        stage='offline owner'
+        await shutdown()
+        assert.equal((await publish()).status,200)
+        assert.equal((await fetch(app.url+'/auth/psina/start',{method:'POST'})).status,502)
+      }finally{
+        await browser?.close()
+        await app.stop()
+      }
+    },{oidc:true})
+  }catch{throw Error('PSina test failed at '+stage)}
+})

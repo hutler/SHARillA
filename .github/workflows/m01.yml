@@ -1,0 +1,56 @@
+name: M01
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-2022]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      - name: Build and test standalone service
+        run: |
+          rustup update stable --no-self-update
+          rustup default stable
+          rustup component add rustfmt clippy
+          npm ci --prefix web --ignore-scripts --no-audit --no-fund
+          npm run build --prefix web
+          cargo fmt --all --check
+          cargo build --locked --quiet
+          cargo test --locked --quiet
+          cargo clippy --locked --all-targets --quiet -- -D warnings
+          node --test web/tests/local.test.mjs
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+        with:
+          repository: hutler/PSina
+          ref: 211ecb301b1826442af7c16cfafc58888646e943
+          path: psina-lab
+          persist-credentials: false
+      - name: Build isolated PSina fixture
+        working-directory: psina-lab
+        run: |
+          npm ci --ignore-scripts --no-audit --no-fund
+          cargo build --locked --quiet --bin psina --example lab-cert
+      - name: Check PSina sign-in and revocation
+        env:
+          PSINA_LAB: ${{ github.workspace }}/psina-lab
+        run: node --test web/tests/psina.test.mjs

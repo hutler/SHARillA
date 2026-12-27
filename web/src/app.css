@@ -1,0 +1,32 @@
+*{box-sizing:border-box}
+body{margin:0;color:#192f2c;font:16px/1.6 "Segoe UI",sans-serif}
+button,input,textarea{font:inherit;color:inherit;border:1px solid #d5dfdd;border-radius:8px;padding:9px 14px;background:white}
+button{cursor:pointer;font-size:14px;font-weight:600}
+button:disabled{opacity:.6;cursor:default}
+button:hover:not(:disabled),button.current{background:#dcefe9;color:#155f4c}
+.primary{color:white;background:#166552;border-color:transparent}
+input,textarea{width:100%;margin:8px 0 18px}
+textarea{resize:vertical;min-height:44vh;font:16px/1.7 Consolas,monospace}
+:focus-visible{outline:2px solid #3c9282;outline-offset:2px}
+h1,.title{font-size:clamp(28px,4vw,40px);font-weight:680;line-height:1.2;letter-spacing:-.03em}
+.brand{font-size:22px;font-weight:750;letter-spacing:-.04em;display:flex;align-items:center;gap:10px;margin-bottom:32px}
+.welcome{display:grid;place-items:center;min-height:100dvh;background:#f3f7f5;padding:20px}
+.welcome section{width:min(420px,100%);background:white;border:1px solid #dde5e2;padding:38px;border-radius:20px;box-shadow:0 12px 45px #16302b0a}
+.welcome button{width:100%;margin-bottom:10px}
+label,.caption,header,.bar{font-size:14px;color:#516964}
+.shell{display:grid;grid-template-columns:280px minmax(0,1fr);min-height:100dvh}
+aside{background:#f4f7f6;padding:26px 20px;display:flex;flex-direction:column;gap:8px}
+nav{flex:1}
+nav button{display:block;width:100%;margin:4px 0;text-align:left;background:transparent;border:none;overflow-wrap:anywhere}
+header,.bar{display:flex;justify-content:space-between;align-items:center;gap:10px}
+header{padding:18px 5%;border-bottom:1px solid #e6edeb}
+section{margin:auto;padding:5%;max-width:920px;overflow-wrap:anywhere}
+article{font-size:17px;line-height:1.75;overflow:auto}
+article img{display:none}
+a{color:#106a56}
+pre{background:#edf4f2;padding:16px;overflow:auto}
+table{border-collapse:collapse}
+th,td{border:1px solid #d5dfdd;padding:8px}
+blockquote{border-left:3px solid #22826d;padding-left:16px;margin-left:0}
+[role=alert]{color:#a53621}
+@media(max-width:720px){.shell{display:block}aside{padding:16px}.brand{margin-bottom:8px}nav{max-height:160px;overflow:auto}.welcome section{padding:26px}}

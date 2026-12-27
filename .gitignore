@@ -13,3 +13,5 @@
 
 *.db.files/
 sharilla.files/
+
+/examples/build-card/target/

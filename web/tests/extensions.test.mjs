@@ -69,3 +69,66 @@ test('SDK v1 · manifest, least privilege, repeated event ID, revocation during 
     assert.equal(calls.length,4)
   }finally{release();server.close();server.closeAllConnections();await app.stop()}
 })
+
+import {chromium} from 'playwright-core'
+import {spawn} from 'node:child_process'
+import {tmpdir} from 'node:os'
+import {mkdtemp,writeFile,readdir,rm,readFile} from 'node:fs/promises'
+import {join} from 'node:path'
+import {createInterface} from 'node:readline'
+
+test('SDK v1 · independent Rust example, source denial, disconnect and durable deduplication',
+  {skip:!process.env.SHARILLA_EXAMPLE},async()=>{
+    const app=await launch(':memory:')
+    const req=client(app)
+    const dir=await mkdtemp(join(tmpdir(),'sharilla-build-card-'))
+    const sample=JSON.parse(await readFile(new URL('../../examples/build-card/manifest.json',import.meta.url)))
+    let browser,child
+    async function start(){
+      child=spawn(process.env.SHARILLA_EXAMPLE,[],{cwd:dir,windowsHide:true,stdio:['ignore','pipe','inherit'],
+        env:{SystemRoot:process.env.SystemRoot,BUILD_CARD_KEY:secret}})
+      const [line]=await once(createInterface({input:child.stdout}),'line')
+      await req(ext,{manifest:sample,secret,port:Number(line)},204)
+    }
+    const stop=async()=>{if(child){const done=once(child,'exit');child.kill();await done;child=null}}
+    const access=readers=>writeFile(join(dir,'grant-run_42.json'),JSON.stringify({title:'Build <img src=x>',status:'passed',readers}))
+    try{
+      await access(['owner'])
+      await writeFile(join(dir,'grant-events.json'),JSON.stringify({readers:['owner']}))
+      const {id}=await req(pages,page)
+      const grants=sample.capabilities.map(capability=>({capability,page_id:id,subject:'owner'}))
+      const invoke=pages+'/'+id+'/extensions/build',path=ext+'/build'
+      const event=()=>req(invoke,{revision:1})
+      await start()
+      await req(path,grants,204,'PUT')
+      const a=await event()
+      assert.deepEqual(await Promise.all([event(),event()]),[a,a])
+      browser=await chromium.launch({channel:'chrome',headless:true})
+      const p=await browser.newPage()
+      p.setDefaultTimeout(13000)
+      await p.goto(app.url+'/#/page/'+id)
+      await p.locator('#key').fill(owner)
+      await p.getByRole('button',{name:'Войти',exact:true}).click()
+      const card=p.locator('.external strong').filter({hasText:'Build <img src=x>'})
+      await card.waitFor()
+      assert.equal(await p.locator('.external img').count(),0)
+      await access([])
+      await p.locator('.external.missing').waitFor()
+      assert.doesNotMatch(await p.locator('body').innerText(),/passed/)
+      await req(invoke,{revision:1,object_id:'run_42'},404)
+      await req(path,null,204,'DELETE')
+      await stop()
+      assert.equal((await req(pages+'/'+id)).body,page.body)
+      await access(['owner'])
+      await start()
+      await req(path,grants,204,'PUT')
+      await card.waitFor()
+      assert.deepEqual(await event(),a)
+      assert.equal((await readdir(join(dir,'inbox'))).length,1)
+    }finally{
+      await browser?.close()
+      await stop()
+      await app.stop()
+      await rm(dir,{recursive:true,force:true})
+    }
+  })

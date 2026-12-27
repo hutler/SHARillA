@@ -7,6 +7,7 @@ publish = false
 
 [workspace]
 resolver = "3"
+exclude = ["psina-lab"]
 
 [dependencies]
 anyhow = "1"

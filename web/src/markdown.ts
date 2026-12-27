@@ -1,7 +1,14 @@
 import MarkdownIt from 'markdown-it'
 import type {Entry,Section} from './library'
 
-const md=new MarkdownIt({html:false}).disable('image')
+export const md=new MarkdownIt({html:false})
+md.renderer.rules.image=(tokens,i)=>{
+  const token=tokens[i],url=String(token.attrGet('src')??'')
+  const key=url.match(/^sharilla-image:([A-Za-z0-9_-]{43})$/)?.[1]
+  const alt=md.utils.escapeHtml(token.content)
+  if(!key)return md.utils.escapeHtml('!['+token.content+']('+url+')')
+  return '<span class="local-image" contenteditable="false"><img data-key="'+key+'" alt="'+alt+'"><span>'+alt+'</span></span>'
+}
 const originalFence=md.renderer.rules.fence!
 type Context={headings:Map<number,string>,pages:Map<string,Entry>,cards:boolean}
 

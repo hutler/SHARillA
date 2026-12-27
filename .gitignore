@@ -1,4 +1,3 @@
-
 # Beads / Dolt files (added by bd init)
 .dolt/
 *.db
@@ -11,3 +10,6 @@
 *.db-*
 *.pem
 .env
+
+*.db.files/
+sharilla.files/

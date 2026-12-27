@@ -220,6 +220,33 @@ impl Tree {
         }
         Ok(())
     }
+    pub fn editable_target(
+        &self,
+        a: &Access,
+        page: Option<&str>,
+        space: &str,
+        parent: Option<&str>,
+    ) -> Api<()> {
+        if let Some(id) = page {
+            self.check(a, id, true, false)?;
+            if self.page_scope(id)?.space.id != space {
+                return Err(MISSING);
+            }
+            return Ok(());
+        }
+        let s = self.scope(space, parent)?;
+        let level = s.space.level(a, &s.policy);
+        if s.archived || level == Level::Hidden {
+            return Err(MISSING);
+        }
+        if level < Level::Write {
+            return Err(DENIED);
+        }
+        if s.depth >= MAX_DEPTH {
+            return Err(BAD);
+        }
+        Ok(())
+    }
     pub fn attach(
         &self,
         db: &Connection,
@@ -228,16 +255,7 @@ impl Tree {
         space: &str,
         parent: Option<&str>,
     ) -> Api<()> {
-        let s = self.scope(space, parent)?;
-        if s.archived || s.space.level(a, &s.policy) == Level::Hidden {
-            return Err(MISSING);
-        }
-        if s.space.level(a, &s.policy) < Level::Write {
-            return Err(DENIED);
-        }
-        if s.depth >= MAX_DEPTH {
-            return Err(BAD);
-        }
+        self.editable_target(a, None, space, parent)?;
         db.execute(
             "INSERT INTO locations(id,space,parent) VALUES(?,?,?)",
             params![id, space, parent],

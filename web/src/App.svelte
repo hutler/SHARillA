@@ -1,5 +1,10 @@
 <script lang="ts">
   import {onMount,tick} from 'svelte'
+  import Editor from './Editor.svelte'
+  import Drafts from './Drafts.svelte'
+  import {pictures,type DraftData,type Draft} from './editing'
+  let working=$state<(DraftData & Partial<Draft>)|null>(null)
+  let drafts=$state(false),editor=$state<Editor>()
   import Results from './Results.svelte'
   import Access from './Access.svelte'
   import {address,parseAddress,render,sectionSource} from './markdown'
@@ -7,14 +12,14 @@
   import Difference from './Difference.svelte'
   import Outline from './Outline.svelte'
   let cards=$state(false),section=$state<Section>(),baseline=$state<Page|null>(null)
-  let diff=$state(false),original=$state(''),compareStamp=$state('')
+  let compareStamp=$state('')
   import type {Library,Entry,Page,Mode} from './library'
   import {trail} from './library'
   import TreeSettings from './TreeSettings.svelte'
   let copied=$state('')
   let copyTimer:ReturnType<typeof setTimeout>
   let lib=$state<Library|null>(null), selected=$state(''), mode=$state<Mode|null>(null)
-  let parent=$state(''), editStamp=$state(''), collapsed=$state<string[]>([])
+  let parent=$state(''), collapsed=$state<string[]>([])
   let pages=$state<Entry[]>([]), page=$state<Page|null>(null)
   let space=$derived(lib?.spaces.find(s=>s.id===selected))
   let index=$derived(new Map(pages.map(e=>[e.id,e])))
@@ -33,35 +38,41 @@
   let requested:string|undefined=location.hash||undefined
   let key=$state(''), secret=$state(''), error=$state(''), search=$state('')
   let write=$state(false), enabled=$state(false), signed=$state(false), busy=$state(false)
-  let edit=$state(false), preview=$state(false), title=$state(''), body=$state('')
+  let edit=$derived(working!==null)
   // Invalidate rendered snippets, counts and backlinks together on ACL or revision changes.
-  let visibility=$derived(JSON.stringify(pages.map(e=>[e.id,e.revision,e.space_id])))
+  let visibility=$derived(JSON.stringify([pages.map(e=>[e.id,e.revision,e.space_id,e.write]),lib?.spaces.map(s=>[s.id,s.stamp,s.write])]))
   let local=$state(false), login=$state(''), role=$state(''), display=$state(''), full=$state(false)
   let canHistory=$state(false), panel=$state(false), versions=$state<Entry[]>([]), historyOpen=$state(false)
   let diagnostics=$state<{version:string,sqlite?:string,postgres?:string,psina:boolean}|null>(null)
   const endpoint='/api/v1/pages'
 
   function clear(){
-    baseline=null;section=undefined;original='';diff=false;copied=''
+    baseline=null;section=undefined;working=null;drafts=false;copied=''
     role='';display='';full=false;canHistory=false;panel=false;versions=[];historyOpen=false;login='';diagnostics=null
-    selected='';lib=null;mode=null;parent='';editStamp='';collapsed=[];requested=undefined;history.replaceState(null,'','/')
-    signed=false; key=''; secret=''; pages=[]; page=null; edit=false; body=''; title=''; search=''; write=false
+    selected='';lib=null;mode=null;parent='';collapsed=[];requested=undefined;history.replaceState(null,'','/')
+    signed=false; key=''; secret=''; pages=[]; page=null; search=''; write=false
     sessionStorage.removeItem('proof')
   }
   async function api(path:string,method='GET',data?:object,signal?:AbortSignal){
+    const file=data instanceof Blob
     const res=await fetch(path,{method,signal,headers:{
       ...(key?{Authorization:'Bearer '+key}:{}),
-      ...(data?{'Content-Type':'application/json'}:{})},body:data?JSON.stringify(data):undefined})
+      ...(data?{'Content-Type':file?data.type:'application/json'}:{})},body:file?data:data?JSON.stringify(data):undefined})
     signal?.throwIfAborted()
     if(res.status===401){clear();throw Error('Доступ закрыт. Проверьте данные для входа.')}
+    if(res.status===409&&path.startsWith('/api/v1/drafts'))throw Object.assign(Error(path.endsWith('/publish')?'Публикация или черновик изменились. Проверьте версии перед сохранением.':'Черновик изменён в другой вкладке. Скопируйте текст и откройте его заново.'),{status:409})
+    if(res.status===400&&path.endsWith('/publish'))throw Error('Проверьте название и границы раздела.')
     if(res.status===409&&path==='/api/v1/tree')throw Error('Название уже занято или настройки изменились. Закройте форму и обновите список.')
     if(res.status===409&&path==='/api/v1/admin')throw Error('Проверьте уникальность имени и актуальность выбранной ревизии.')
     if(res.status===429)throw Error('Слишком много попыток. Попробуйте позже.')
     if(res.status===400&&path.startsWith('/api/v1/search'))throw Error('Введите до 12 слов и 256 символов.')
     if(res.status===400&&path.includes('/sections/'))throw Error('Сохраните один заголовок и текст до следующего заголовка. Для изменения структуры откройте всю страницу.')
+    if(res.status===413&&file)throw Error('До 20 изображений на черновик, не более 5 МиБ каждое.')
+    if(res.status===415&&file)throw Error('Файл не распознан как PNG, JPEG или WebP.')
     if(res.status===404)throw Error('Страница недоступна.')
     if(res.status===409)throw Error('Страница уже изменилась. Скопируйте свой текст и откройте последнюю версию.')
     if(!res.ok)throw Error(res.status===413?'Текст слишком большой. Ограничение запроса — 1 МБ.':'Запрос отклонён. Проверьте настройки и доступность службы.')
+    if(res.headers.get('content-type')?.startsWith('image/'))return res.blob()
     return res.status===204?null:res.json()
   }
   async function run(fn:()=>Promise<void>){
@@ -77,7 +88,7 @@
       data.login+' · '+(role==='operator'?'Оператор':write?'Редактирование':full?'Чтение':'Участник')
   }
   async function open(id?:string,revision?:number,anchor?:string){
-    baseline=null;section=undefined;original='';body='';title='';diff=false
+    baseline=null;section=undefined;working=null;drafts=false
     copied=''
     page=null;versions=[];historyOpen=false;panel=false;mode=null
     if(id){
@@ -123,7 +134,7 @@
       await open()
       throw Error('Раздел изменился. Выберите страницу заново.')
     }
-    panel=false;mode=next
+    drafts=false;panel=false;mode=next
   }
   async function refresh(){
     try{
@@ -136,7 +147,7 @@
       const moved=found&&found.space_id!==selected
       showList(data)
       if(lost||lostWrite||moved||(changed&&mode)){
-        edit=false;body='';title='';search='';parent='';mode=null
+        working=null;search='';parent='';mode=null
         await open();error='Доступ или расположение страницы изменились.'
       }
     }catch(e){clear();throw e}
@@ -206,26 +217,32 @@
     }
   }
   function begin(create=false,child=false,part?:Section){
-    section=part;diff=false;baseline=null
+    section=part;baseline=null;drafts=false
     panel=false;mode=null;parent=child?page?.id??'':''
-    editStamp=space?.stamp??''
     versions=[];historyOpen=false
     if(create)page=null
-    original=page&&part?sectionSource(page.body,part):page?.body??''
-    title=page?.title??'';body=original;preview=false;edit=true;error=''
+    working={title:page?.title??'',body:page&&part?sectionSource(page.body,part):page?.body??'',
+      page_id:page?.id??null,parent_id:create?parent||null:null,space_id:selected,
+      section_id:part?.id??null,base_revision:page?.revision??0,stamp:space?.stamp??''}
+    error=''
   }
-  async function save(){
-    const saved=section&&page?await api(endpoint+'/'+page.id+'/sections/'+section.id,'PATCH',{
-      body,base_revision:page.revision,stamp:editStamp
-    }):await api(page?endpoint+'/'+page.id:endpoint,page?'PUT':'POST',{
-      title,body,base_revision:page?.revision??0,stamp:editStamp,
-      ...(page?{}:{space_id:selected,parent_id:parent||null})})
-    const anchor=section?.id
-    edit=false;search='';parent='';section=undefined;original='';body=''
-    if(anchor){
-      showList(await api(endpoint))
-      await open(saved.id,undefined,anchor)
-    }else await load(saved.id)
+  async function resume(id:string){
+    const d:Draft=await api('/api/v1/drafts/'+id)
+    showList(await api(endpoint))
+    if(!lib?.spaces.some(s=>s.id===d.space_id))throw Error('Пространство недоступно.')
+    selected=d.space_id
+    await open(d.page_id??undefined)
+    parent=d.parent_id??''
+    section=page?.sections.find(s=>s.id===d.section_id)
+    if(d.section_id&&!section)throw Error('Раздел удалён. Черновик остался в списке.')
+    if(d.page_id&&!item?.write)throw Error('Редактирование недоступно.')
+    working=d
+  }
+  async function finish(id?:string,anchor?:string){
+    working=null;search='';parent='';section=undefined
+    showList(await api(endpoint))
+    await open(id??page?.id,undefined,anchor)
+    if(!id)drafts=true
   }
   onMount(()=>{
     void run(boot)
@@ -321,16 +338,19 @@
         <nav aria-label="Дерево страниц">{@render tree('',0)}</nav>
       {/if}
       {#if space?.write}<button class="primary" disabled={busy||edit} onclick={()=>begin(true)}>＋ Новая страница</button>{/if}
+      {#if role==='owner'||role==='member'}
+        <button class:current={drafts} disabled={busy||edit} onclick={()=>run(async()=>{showList(await api(endpoint));panel=false;mode=null;drafts=true})}>Мои черновики</button>
+      {/if}
       {#if lib?.archived.length}
         <button class="textAction" disabled={busy||edit} onclick={()=>run(()=>settings('archive'))}>Архив · {lib.archived.length}</button>
       {/if}
       {#if role==='owner'}
-        <button class:current={panel} disabled={busy||edit} onclick={()=>run(async()=>{mode=null;panel=!panel; if(!panel)await load(page?.id);else showList(await api(endpoint))})}>Управление доступом</button>
+        <button class:current={panel} disabled={busy||edit} onclick={()=>run(async()=>{mode=null;drafts=false;panel=!panel; if(!panel)await load(page?.id);else showList(await api(endpoint))})}>Управление доступом</button>
       {/if}
     </aside>
     <main>
       <header><span>{display}</span><div class="tools"><button disabled={busy||edit} onclick={()=>run(()=>load(page?.id))}>Обновить</button>
-        <button disabled={busy} onclick={()=>run(async()=>{try{await api('/auth/logout','POST')}finally{clear()}})}>Выйти</button></div>
+        <button disabled={busy} onclick={()=>run(async()=>{await editor?.beforeLeave();try{await api('/auth/logout','POST')}finally{clear()}})}>Выйти</button></div>
       </header>
       <section>
         {#if error}<p role="alert">{error}</p>{/if}
@@ -343,26 +363,12 @@
           {/key}
         {:else if panel&&role==='owner'}
           <Access {pages} spaces={lib?.spaces??[]} {api} close={()=>run(async()=>{panel=false;await load(page?.id)})}/>
-        {:else if edit}
-          <p class="crumb">{space?.title} / {parent?index.get(parent)?.title:page?'Правка':'Новая страница'}</p>
-          <div class="bar">
-            <span>{section?'Раздел · '+section.title:'Markdown'}</span>
-            <div class="tools">
-              {#if page}<button class:current={diff} onclick={()=>{diff=!diff;preview=false}}>Изменения</button>{/if}
-              <button onclick={()=>{preview=!preview;diff=false}}>{preview?'К тексту':'Предпросмотр'}</button>
-            </div>
-          </div>
-          {#if section}
-            <p class="caption">Редактируется заголовок и текст до следующего заголовка. Остальная часть страницы сохранится без изменений.</p>
-          {:else}
-            <input class="title" placeholder="Название страницы" aria-label="Название страницы" maxlength="180" bind:value={title}/>
-          {/if}
-          {#if diff&&page}
-            <Difference before={(section?'':page.title+'\n\n')+original} after={(section?'':title+'\n\n')+body}/>
-          {:else if preview}<article>{@html render(body,index,cards)}</article>
-          {:else}<textarea bind:value={body} placeholder="Начните писать…" aria-label="Текст страницы"></textarea>{/if}
-          <div class="bar"><button disabled={busy} onclick={()=>run(async()=>{edit=false;await load(page?.id)})}>Отмена</button>
-          <button class="primary" disabled={!title.trim()||busy} onclick={()=>run(save)}>Сохранить</button></div>
+        {:else if drafts}
+          {#key visibility}
+            <Drafts {api} {busy} spaces={lib?.spaces??[]} close={()=>run(()=>load(page?.id))} resume={id=>run(()=>resume(id))}/>
+          {/key}
+        {:else if working}
+          <Editor bind:this={editor} initial={working} {page} {index} {api} {cards} close={finish} spaceTitle={space?.title??''}/>
         {:else if page}
           <div class="crumb">
             <span>{space?.title}</span>
@@ -413,7 +419,7 @@
           <h1>{page.title}</h1>
           <Outline {page} {historyOpen} {busy} write={!!item?.write}
             copy={part=>run(()=>copyLink(part))} edit={part=>begin(false,false,part)}/>
-          <article>{@html render(page.body,index,cards,page.sections)}</article>
+          <article use:pictures={{api,path:endpoint+'/'+page.id,content:page.body,revision:historyOpen?page.revision:undefined}}>{@html render(page.body,index,cards,page.sections)}</article>
           {#if !historyOpen}
             {#key visibility}
               <Results target={page.id} {api} {visit} disabled={busy}/>

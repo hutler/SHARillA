@@ -61,6 +61,11 @@ test('PSina · manifest, browser MFA, read-only, global logout and offline owner
           assert.equal((await fetch(url+'/'+old.pages[0].id+'/'+suffix,{headers:keyHeaders(reader)})).status,404)
         }
         assert.equal((await fetch(app.url+'/api/v1/admin',{headers:keyHeaders(reader)})).status,403)
+        stage='M06 drafts remain private'
+        const drafts=app.url+'/api/v1/drafts'
+        assert.equal((await fetch(drafts,{headers:keyHeaders(reader)})).status,403)
+        assert.equal((await fetch(drafts,{method:'POST',headers:{...keyHeaders(reader),'Content-Type':'application/json'},
+          body:JSON.stringify({space_id:'main',base_revision:0,stamp:old.spaces[0].stamp,title:'Закрыто',body:''})})).status,403)
         stage='M03 space and parent restrictions'
         const create=async(path,data)=>{
           const res=await fetch(app.url+'/api/v1/'+path,{method:'POST',

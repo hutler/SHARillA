@@ -36,7 +36,7 @@ pub struct Section {
 #[derive(Serialize)]
 pub struct View {
     #[serde(flatten)]
-    page: Page,
+    pub page: Page,
     sections: Vec<Section>,
 }
 
@@ -111,6 +111,10 @@ fn sections(db: &Connection, page: &Page) -> anyhow::Result<Vec<Section>> {
         }
     }
     Ok(result)
+}
+
+pub fn has_section(db: &Connection, page: &Page, id: &str) -> Api<bool> {
+    Ok(sections(db, page)?.iter().any(|s| s.id == id))
 }
 
 pub fn view(db: &Connection, page: Page) -> Api<View> {
@@ -197,9 +201,9 @@ pub fn publish(db: &Connection, a: &Access, page: Page) -> Api<Json<View>> {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Patch {
-    base_revision: i64,
-    body: String,
-    stamp: Option<String>,
+    pub base_revision: i64,
+    pub body: String,
+    pub stamp: Option<String>,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -278,44 +282,51 @@ pub async fn patch(
     Path((id, sid)): Path<(String, String)>,
     Json(change): Json<Patch>,
 ) -> Api<Json<View>> {
-    app.authorized(&h, move |db, a| {
-        let p = current(db, &a, &id, change.base_revision, change.stamp.as_deref())?;
-        let mut old = view(db, p)?;
-        let idx = old
-            .sections
-            .iter()
-            .position(|s| s.id == sid)
-            .ok_or(Status::NOT_FOUND)?;
-        let section = &old.sections[idx];
-        if change.body.contains('\0') {
-            return Err(Status::BAD_REQUEST.into());
-        }
-        let mut body = change.body;
-        if section.end < old.page.body.len() && !body.ends_with('\n') {
-            body.push('\n')
-        }
-        let after = section.start + body.len();
-        old.page
-            .body
-            .replace_range(section.start..section.end, &body);
-        if old.page.body.len() > 1024 * 1024 {
-            return Err(Status::PAYLOAD_TOO_LARGE.into());
-        }
-        let mut next = outline(&old.page.body, change.base_revision + 1);
-        // Reject new headings and fences that would swallow a following section.
-        if next.len() != old.sections.len()
-            || next[idx].start != section.start
-            || next[idx].end != after
-        {
-            return Err(Status::BAD_REQUEST.into());
-        }
-        for (s, prev) in next.iter_mut().zip(old.sections) {
-            s.id = prev.id
-        }
-        old.sections = next;
-        rewrite(db, &a, old, change.base_revision)
-    })
-    .await
+    app.authorized(&h, move |db, a| patch_section(db, &a, id, sid, change))
+        .await
+}
+pub fn patch_section(
+    db: &crate::db::Transaction<'_>,
+    a: &Access,
+    id: String,
+    sid: String,
+    change: Patch,
+) -> Api<Json<View>> {
+    let p = current(db, a, &id, change.base_revision, change.stamp.as_deref())?;
+    let mut old = view(db, p)?;
+    let idx = old
+        .sections
+        .iter()
+        .position(|s| s.id == sid)
+        .ok_or(Status::NOT_FOUND)?;
+    let section = &old.sections[idx];
+    if change.body.contains('\0') {
+        return Err(Status::BAD_REQUEST.into());
+    }
+    let mut body = change.body;
+    if section.end < old.page.body.len() && !body.ends_with('\n') {
+        body.push('\n')
+    }
+    let after = section.start + body.len();
+    old.page
+        .body
+        .replace_range(section.start..section.end, &body);
+    if old.page.body.len() > 1024 * 1024 {
+        return Err(Status::PAYLOAD_TOO_LARGE.into());
+    }
+    let mut next = outline(&old.page.body, change.base_revision + 1);
+    // Reject new headings and fences that would swallow a following section.
+    if next.len() != old.sections.len()
+        || next[idx].start != section.start
+        || next[idx].end != after
+    {
+        return Err(Status::BAD_REQUEST.into());
+    }
+    for (s, prev) in next.iter_mut().zip(old.sections) {
+        s.id = prev.id
+    }
+    old.sections = next;
+    rewrite(db, a, old, change.base_revision)
 }
 
 pub async fn restore(

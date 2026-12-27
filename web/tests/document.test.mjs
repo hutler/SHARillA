@@ -196,7 +196,7 @@ test('M05 · browser edits one section, follows links, reviews diff and revokes 
     await admin.getByText('Ревизия 2',{exact:true}).waitFor()
     assert.ok(admin.url().endsWith(route+anchor))
     await admin.locator('#section-'+id).filter({hasText:'Релиз'}).waitFor()
-    assert.equal((await req(pages+'/'+doc.id)).body,intro+'## Релиз\nГотово\n\n'+last+'\n'+card(target.id)+'\n')
+    assert.equal((await req(pages+'/'+doc.id)).body,intro+'## Релиз\r\nГотово\r\n\r\n'+last+'\n'+card(target.id)+'\n')
     await click(admin,'История')
     await click(admin,'v1 · Памятка')
     await click(admin,'Сравнить с текущей')

@@ -1,11 +1,11 @@
-use crate::{db::Connection, document, psina, search};
+use crate::{db::Connection, document, drafts, psina, search};
 use anyhow::{Context, Result, ensure};
 use rusqlite::params;
 
 pub fn sqlite(path: &str) -> Result<Connection> {
     let db = rusqlite::Connection::open(path)?;
     let version: i64 = db.pragma_query_value(None, "user_version", |row| row.get(0))?;
-    ensure!(version <= 5, "Unsupported database version");
+    ensure!(version <= 6, "Unsupported database version");
     db.execute_batch(
         "CREATE TABLE IF NOT EXISTS pages (
         id TEXT NOT NULL, revision INTEGER NOT NULL, title TEXT NOT NULL,
@@ -16,15 +16,16 @@ pub fn sqlite(path: &str) -> Result<Connection> {
         db.execute_batch(include_str!("library.sql"))?;
     }
     let mut db = Connection::SQLite(db);
-    if version < 5 {
+    if version < 6 {
         let tx = db.transaction()?;
         tx.execute_batch(document::SCHEMA)?;
         if version < 4 {
             search::install(&tx)?
-        } else {
+        } else if version == 4 {
             search::rebuild(&tx)?
         }
-        tx.execute_batch("PRAGMA user_version=5")?;
+        tx.execute_batch(drafts::SCHEMA)?;
+        tx.execute_batch("PRAGMA user_version=6")?;
         tx.commit()?;
     }
     Ok(db)
@@ -50,7 +51,7 @@ pub fn postgres() -> Result<Connection> {
     ensure!(
         tx.query_row("SELECT version FROM sharilla_schema", &[], |r| r
             .get::<i64>(0))?
-            == 5,
+            == 6,
         "Unsupported database version"
     );
     tx.execute_batch(
@@ -72,12 +73,19 @@ fn upgrade(db: &Connection) -> Result<()> {
         search::rebuild(db)?;
         db.execute_batch("UPDATE sharilla_schema SET version=5")?;
     }
+    if db.query_row("SELECT version FROM sharilla_schema", &[], |r| {
+        r.get::<i64>(0)
+    })? == 5
+    {
+        db.execute_batch(drafts::SCHEMA)?;
+        db.execute_batch("UPDATE sharilla_schema SET version=6")?;
+    }
     Ok(())
 }
 
 // Only durable state moves. Explicit columns preserve history order and avoid
 // depending on physical column order. Never open a missing source with CREATE.
-const TABLES: [(&str, &str); 9] = [
+const TABLES: [(&str, &str); 11] = [
     ("pages", "rowid,id,revision,title,body"),
     ("section_map", "page,revision,ids"),
     ("accounts", "login,digest,kind,enabled,generation"),
@@ -86,6 +94,8 @@ const TABLES: [(&str, &str); 9] = [
     ("grants", "login,page,revision,until"),
     ("audit", "id,at,actor,action,target,detail"),
     ("spaces", "id,title,manager,policy,stamp,archived"),
+    ("drafts", "id,author,version,updated,payload"),
+    ("editor_images", "id,draft,page,mime"),
     ("locations", "id,space,parent,policy,archived"),
 ];
 
@@ -96,8 +106,8 @@ pub fn migrate(path: &str) -> Result<()> {
     let source = source.transaction()?;
     let v: i64 = source.query_row("PRAGMA user_version", &[], |r| r.get(0))?;
     ensure!(
-        (3..=5).contains(&v),
-        "Open the SQLite file with SHARillA M05 before migrating"
+        (3..=6).contains(&v),
+        "Open the SQLite file with SHARillA M06 before migrating"
     );
     ensure!(
         source.query("PRAGMA foreign_key_check", &[])?.is_empty(),
@@ -109,7 +119,11 @@ pub fn migrate(path: &str) -> Result<()> {
     ensure!(empty(&tx)?, "PostgreSQL requires an empty public schema");
     tx.execute_batch(include_str!("postgres.sql"))?;
     tx.execute_batch(document::SCHEMA)?;
+    tx.execute_batch(drafts::SCHEMA)?;
     for (table, cols) in TABLES {
+        if matches!(table, "drafts" | "editor_images") && v < 6 {
+            continue;
+        }
         if table == "section_map" && v < 5 {
             continue;
         }
@@ -148,7 +162,7 @@ pub fn migrate(path: &str) -> Result<()> {
       SELECT setval(pg_get_serial_sequence('pages','rowid'),COALESCE(MAX(rowid),0)+1,false) FROM pages;
       SELECT setval(pg_get_serial_sequence('audit','id'),COALESCE(MAX(id),0)+1,false) FROM audit;")?;
     search::install(&tx)?;
-    tx.execute_batch("UPDATE sharilla_schema SET version=5")?;
+    tx.execute_batch("UPDATE sharilla_schema SET version=6")?;
     tx.commit()?;
     // The source is intentionally rolled back on drop, even on success.
     Ok(())

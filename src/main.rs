@@ -2,6 +2,8 @@
 mod access;
 mod db;
 mod document;
+mod drafts;
+mod images;
 mod library;
 mod psina;
 mod search;
@@ -44,6 +46,8 @@ struct Options {
     generate_key: bool,
     #[arg(long)]
     no_page_cards: bool,
+    #[arg(long)]
+    files: Option<std::path::PathBuf>,
 }
 
 struct App {
@@ -52,6 +56,7 @@ struct App {
     dummy: String,
     provider: Option<psina::Provider>,
     page_cards: bool,
+    files: std::path::PathBuf,
 }
 type Shared = Arc<App>;
 #[derive(Debug)]
@@ -242,42 +247,48 @@ async fn save(
     id: Option<String>,
     edit: store::Edit,
 ) -> Api<Json<document::View>> {
-    app.authorized(&h, move |db, a| {
-        let tree = library::Tree::load(db)?;
-        if let Some(key) = &id {
-            tree.check(&a, key, true, false)?;
-            if edit.parent_id.is_some() || edit.space_id.is_some() {
-                return Err(Status::BAD_REQUEST.into());
-            }
-        } else if matches!(a.role, "psina" | "operator") {
-            return Err(Status::FORBIDDEN.into());
-        }
-        if edit.body.contains('\0')
-            || edit.title.contains('\0')
-            || edit.title.trim().is_empty()
-            || edit.title.chars().count() > 180
-            || edit.base_revision < 0
-            || (edit.base_revision == 0) != id.is_none()
-        {
+    app.authorized(&h, move |db, a| publish_edit(db, &a, id, edit))
+        .await
+}
+fn publish_edit(
+    db: &db::Transaction<'_>,
+    a: &access::Access,
+    id: Option<String>,
+    edit: store::Edit,
+) -> Api<Json<document::View>> {
+    let tree = library::Tree::load(db)?;
+    if let Some(key) = &id {
+        tree.check(a, key, true, false)?;
+        if edit.parent_id.is_some() || edit.space_id.is_some() {
             return Err(Status::BAD_REQUEST.into());
         }
-        let space = edit.space_id.as_deref().unwrap_or("main");
-        let key = match id {
-            Some(key) => {
-                tree.check_stamp(Some(&key), space, edit.stamp.as_deref())?;
-                key
-            }
-            None => {
-                let key = psina::random();
-                tree.attach(db, &a, &key, space, edit.parent_id.as_deref())?;
-                tree.check_stamp(None, space, edit.stamp.as_deref())?;
-                key
-            }
-        };
-        let p = store::save(db, key, edit)?.ok_or(Status::CONFLICT)?;
-        document::publish(db, &a, p)
-    })
-    .await
+    } else if matches!(a.role, "psina" | "operator") {
+        return Err(Status::FORBIDDEN.into());
+    }
+    if edit.body.contains('\0')
+        || edit.title.contains('\0')
+        || edit.title.trim().is_empty()
+        || edit.title.chars().count() > 180
+        || edit.base_revision < 0
+        || (edit.base_revision == 0) != id.is_none()
+    {
+        return Err(Status::BAD_REQUEST.into());
+    }
+    let space = edit.space_id.as_deref().unwrap_or("main");
+    let key = match id {
+        Some(key) => {
+            tree.check_stamp(Some(&key), space, edit.stamp.as_deref())?;
+            key
+        }
+        None => {
+            let key = psina::random();
+            tree.attach(db, a, &key, space, edit.parent_id.as_deref())?;
+            tree.check_stamp(None, space, edit.stamp.as_deref())?;
+            key
+        }
+    };
+    let p = store::save(db, key, edit)?.ok_or(Status::CONFLICT)?;
+    document::publish(db, a, p)
 }
 async fn update(
     State(app): Ctx,
@@ -345,7 +356,7 @@ async fn guard(State(host): State<String>, req: Request, next: Next) -> Response
         ("x-content-type-options", "nosniff"),
         (
             "content-security-policy",
-            "default-src 'self'; style-src 'self' 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'; object-src 'none'",
+            "default-src 'self'; img-src 'self' blob:; style-src 'self' 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'; object-src 'none'",
         ),
     ] {
         res.headers_mut()
@@ -386,6 +397,13 @@ async fn main() -> Result<()> {
         )?),
         _ => None,
     };
+    let files = o.files.unwrap_or_else(|| {
+        if o.postgres || o.db == ":memory:" {
+            "sharilla.files".into()
+        } else {
+            format!("{}.files", o.db).into()
+        }
+    });
     let db = tokio::task::spawn_blocking(move || {
         if o.postgres {
             storage::postgres()
@@ -401,6 +419,7 @@ async fn main() -> Result<()> {
     let state = Arc::new(App {
         page_cards,
         store: Mutex::new(db),
+        files,
         owner,
         dummy,
         provider,
@@ -433,6 +452,18 @@ async fn main() -> Result<()> {
                 Json(json!({"ready":true,"psina":enabled,"page_cards":page_cards}))
             }),
         )
+        .route("/api/v1/drafts", get(drafts::list).post(drafts::create))
+        .route(
+            "/api/v1/drafts/{id}",
+            get(drafts::read).put(drafts::update).delete(drafts::remove),
+        )
+        .route("/api/v1/drafts/{id}/publish", post(drafts::publish))
+        .route(
+            "/api/v1/drafts/{id}/images",
+            post(images::upload).layer(DefaultBodyLimit::max(5 * 1024 * 1024)),
+        )
+        .route("/api/v1/drafts/{id}/images/{image}", get(images::draft))
+        .route("/api/v1/pages/{id}/images/{image}", get(images::published))
         .route("/api/v1/search", get(search::find))
         .route("/api/v1/pages/{id}/backlinks", get(search::backlinks))
         .route("/api/v1/tree", post(library::change))

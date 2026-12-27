@@ -1,0 +1,112 @@
+name: Ubuntu server pilot
+on:
+  push:
+    branches: [ci/sharilla-a59-ubuntu-2404]
+  workflow_dispatch:
+permissions:
+  contents: read
+env:
+  CARGO_PROFILE_DEV_DEBUG: '0'
+  CARGO_INCREMENTAL: '0'
+jobs:
+  package:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      - name: Build native Linux package
+        run: |
+          rustup update stable --no-self-update
+          rustup default stable
+          rustc --version
+          bash deploy/ubuntu/package.sh
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: SHARillA-LAN-Ubuntu-24.04-x64
+          path: dist/*.tar.gz*
+          if-no-files-found: error
+          retention-days: 7
+          compression-level: 0
+
+  service:
+    needs: package
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131
+        with:
+          name: SHARillA-LAN-Ubuntu-24.04-x64
+          path: ${{ runner.temp }}
+      - name: Install archive, test network client, restart and verify restored files
+        run: bash deploy/ubuntu/verify.sh
+      - if: failure()
+        run: sudo journalctl -u sharilla --no-pager -n 25
+
+  compatibility:
+    needs: package
+    strategy:
+      fail-fast: false
+      matrix:
+        issuer:
+          - 6d813f77055237942dd6a4f6346d32f5f1a4780e
+          - ccb3e6372ab0e0a936139588649ee8385984e5bf
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131
+        with:
+          name: SHARillA-LAN-Ubuntu-24.04-x64
+          path: ${{ runner.temp }}
+      - name: Check archive and binary
+        working-directory: ${{ runner.temp }}
+        run: |
+          name=SHARillA-LAN-Ubuntu-24.04-x64
+          sha256sum -c "$name.tar.gz.sha256"
+          tar -xzf "$name.tar.gz"
+          cd "$name"
+          sha256sum -c SHA256SUMS
+          test "$(cat REVISION)" = "$GITHUB_SHA"
+          echo "SHARILLA_TEST_BINARY=$PWD/sharilla" >> "$GITHUB_ENV"
+      - name: Standalone browser and HTTPS
+        run: |
+          npm ci --prefix web --ignore-scripts --no-audit --no-fund
+          node --test web/tests/server.test.mjs
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+        with:
+          repository: hutler/PSina
+          ref: ${{ matrix.issuer }}
+          path: psina-lab
+          persist-credentials: false
+      - name: Build isolated issuer
+        working-directory: psina-lab
+        run: |
+          test "$(git rev-parse HEAD)" = "${{ matrix.issuer }}"
+          rustup update stable --no-self-update
+          rustup default stable
+          npm ci --ignore-scripts --no-audit --no-fund
+          cargo build --locked --quiet --bin psina --example lab-cert
+      - name: Test native and web OIDC, revocations and logout
+        env:
+          PSINA_LAB: ${{ github.workspace }}/psina-lab
+        run: |
+          if [[ "${{ matrix.issuer }}" == 6d813f7* ]]; then
+            node --test --test-name-pattern=OIDC web/tests/psina.test.mjs
+          else
+            node --test web/tests/psina.test.mjs
+          fi

@@ -132,7 +132,8 @@ impl App {
             access::Identity::Owner
         } else if key.starts_with("local.") {
             access::Identity::Local(key.to_owned())
-        } else if let Some(p) = &self.provider
+        } else if !key.starts_with("l2.")
+            && let Some(p) = &self.provider
             && p.active(key).await
         {
             access::Identity::Psina
@@ -488,6 +489,12 @@ async fn main() -> Result<()> {
         .route("/integrations/potask/links/{key}/{rev}", get(index))
         .route("/integrations/potask/handoffs/{key}", get(index))
         .route("/api/v1/potask", post(bridge::local))
+        .route(
+            "/integrations/potask/links/{key}/{rev}/drafts/{assignment}",
+            get(index),
+        )
+        .route("/api/v1/l2", post(bridge::l2::human))
+        .route("/api/v1/l2/{operation}", post(bridge::l2::agent))
         .route(
             "/pdf.mjs",
             get(|| async {

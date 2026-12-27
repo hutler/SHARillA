@@ -4,7 +4,7 @@ export type DraftData={
   stamp:string,base_revision:number,title:string,body:string
 }
 export type Draft=DraftData & {id:string,version:number,updated:number}
-export type Api=(path:string,method?:string,data?:object,signal?:AbortSignal)=>Promise<any>
+export type Api=(path:string,method?:string,data?:object,signal?:AbortSignal,requestId?:string)=>Promise<any>
 export type PictureSource={api:Api,path:string,revision?:number,content:string}
 
 // Each mounted view owns its blob URLs. Remove them together with the view.

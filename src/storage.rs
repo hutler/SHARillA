@@ -5,7 +5,7 @@ use rusqlite::params;
 pub fn sqlite(path: &str) -> Result<Connection> {
     let db = rusqlite::Connection::open(path)?;
     let version: i64 = db.pragma_query_value(None, "user_version", |row| row.get(0))?;
-    ensure!(version <= 8, "Unsupported database version");
+    ensure!(version <= 9, "Unsupported database version");
     db.execute_batch(
         "CREATE TABLE IF NOT EXISTS pages (
         id TEXT NOT NULL, revision INTEGER NOT NULL, title TEXT NOT NULL,
@@ -16,7 +16,7 @@ pub fn sqlite(path: &str) -> Result<Connection> {
         db.execute_batch(include_str!("library.sql"))?;
     }
     let mut db = Connection::SQLite(db);
-    if version < 8 {
+    if version < 9 {
         let tx = db.transaction()?;
         tx.execute_batch(document::SCHEMA)?;
         if version < 4 {
@@ -27,7 +27,8 @@ pub fn sqlite(path: &str) -> Result<Connection> {
         tx.execute_batch(drafts::SCHEMA)?;
         tx.execute_batch(images::SCHEMA)?;
         tx.execute_batch(bridge::SCHEMA)?;
-        tx.execute_batch("PRAGMA user_version=8")?;
+        tx.execute_batch(bridge::l2::SCHEMA)?;
+        tx.execute_batch("PRAGMA user_version=9")?;
         tx.commit()?;
     }
     Ok(db)
@@ -53,7 +54,7 @@ pub fn postgres() -> Result<Connection> {
     ensure!(
         tx.query_row("SELECT version FROM sharilla_schema", &[], |r| r
             .get::<i64>(0))?
-            == 8,
+            == 9,
         "Unsupported database version"
     );
     tx.execute_batch(
@@ -96,12 +97,19 @@ fn upgrade(db: &Connection) -> Result<()> {
         db.execute_batch(bridge::SCHEMA)?;
         db.execute_batch("UPDATE sharilla_schema SET version=8")?;
     }
+    if db.query_row("SELECT version FROM sharilla_schema", &[], |r| {
+        r.get::<i64>(0)
+    })? == 8
+    {
+        db.execute_batch(bridge::l2::SCHEMA)?;
+        db.execute_batch("UPDATE sharilla_schema SET version=9")?;
+    }
     Ok(())
 }
 
 // Only durable state moves. Explicit columns preserve history order and avoid
 // depending on physical column order. Never open a missing source with CREATE.
-const TABLES: [(&str, &str); 15] = [
+const TABLES: [(&str, &str); 17] = [
     ("pages", "rowid,id,revision,title,body"),
     ("section_map", "page,revision,ids"),
     ("accounts", "login,digest,kind,enabled,generation"),
@@ -119,6 +127,11 @@ const TABLES: [(&str, &str); 15] = [
     ("pt_pairs", "scope,login,binding,generation,expires,remote"),
     ("pt_links", "scope,id,task,page,pinned,removed"),
     ("pt_handoffs", "scope,id,retry,payload,until,decision"),
+    (
+        "pt_l2",
+        "id,scope,token,link,job,expires,revoked,prepared,payload",
+    ),
+    ("pt_stop", "id"),
     ("locations", "id,space,parent,policy,archived"),
 ];
 
@@ -129,7 +142,7 @@ pub fn migrate(path: &str) -> Result<()> {
     let source = source.transaction()?;
     let v: i64 = source.query_row("PRAGMA user_version", &[], |r| r.get(0))?;
     ensure!(
-        (3..=8).contains(&v),
+        (3..=9).contains(&v),
         "Open the SQLite file with SHARillA M08 before migrating"
     );
     ensure!(
@@ -145,7 +158,11 @@ pub fn migrate(path: &str) -> Result<()> {
     tx.execute_batch(drafts::SCHEMA)?;
     tx.execute_batch(images::SCHEMA)?;
     tx.execute_batch(bridge::SCHEMA)?;
+    tx.execute_batch(bridge::l2::SCHEMA)?;
     for (table, cols) in TABLES {
+        if matches!(table, "pt_l2" | "pt_stop") && v < 9 {
+            continue;
+        }
         if table.starts_with("pt_") && v < 8 {
             continue;
         }
@@ -193,7 +210,7 @@ pub fn migrate(path: &str) -> Result<()> {
       SELECT setval(pg_get_serial_sequence('pages','rowid'),COALESCE(MAX(rowid),0)+1,false) FROM pages;
       SELECT setval(pg_get_serial_sequence('audit','id'),COALESCE(MAX(id),0)+1,false) FROM audit;")?;
     search::install(&tx)?;
-    tx.execute_batch("UPDATE sharilla_schema SET version=8")?;
+    tx.execute_batch("UPDATE sharilla_schema SET version=9")?;
     tx.commit()?;
     // The source is intentionally rolled back on drop, even on success.
     Ok(())

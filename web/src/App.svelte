@@ -1,5 +1,6 @@
 <script lang="ts">
   import {onMount,tick} from 'svelte'
+  import AgentReview from './AgentReview.svelte'
   import Potask from './Potask.svelte'
   import Cards from './Cards.svelte'
   import Attachments from './Attachments.svelte'
@@ -15,7 +16,8 @@
   import Difference from './Difference.svelte'
   import Outline from './Outline.svelte'
   let linked=$state(false), pairing=$state(false), handoff=$state('')
-  let incoming=location.pathname.match(/^\/integrations\/potask\/(?:links\/([\w-]{1,128})\/([1-9]\d*)|handoffs\/([\w-]{1,128}))$/)
+  let proposed=$state<{link_id:string,revision:number,assignment_id:string}>()
+  let incoming=location.pathname.match(/^\/integrations\/potask\/(?:links\/([\w-]{1,128})\/([1-9]\d*)(?:\/drafts\/([\w-]{1,128}))?|handoffs\/([\w-]{1,128}))$/)
   let cards=$state(false),section=$state<Section>(),baseline=$state<Page|null>(null)
   let compareStamp=$state('')
   import type {Library,Entry,Page,Mode} from './library'
@@ -52,16 +54,17 @@
   const endpoint='/api/v1/pages'
 
   function clear(){
-    pairing=false;handoff='';incoming=null
+    pairing=false;handoff='';incoming=null;proposed=undefined
     baseline=null;section=undefined;working=null;drafts=false;copied=''
     role='';display='';full=false;canHistory=false;panel=false;versions=[];historyOpen=false;login='';diagnostics=null
     selected='';lib=null;mode=null;parent='';collapsed=[];requested=undefined;history.replaceState(null,'','/')
     signed=false; key=''; secret=''; pages=[]; page=null; search=''; write=false
     sessionStorage.removeItem('proof')
   }
-  async function api(path:string,method='GET',data?:object,signal?:AbortSignal){
+  async function api(path:string,method='GET',data?:object,signal?:AbortSignal,requestId?:string){
     const file=data instanceof Blob
     const res=await fetch(path,{method,signal,headers:{
+      ...(requestId?{'Idempotency-Key':requestId}:{}),
       ...(key?{Authorization:'Bearer '+key}:{}),
       ...(data?{'Content-Type':file?data.type:'application/json'}:{})},body:file?data:data?JSON.stringify(data):undefined})
     signal?.throwIfAborted()
@@ -126,10 +129,11 @@
     showList(await api(endpoint))
     const wanted=requested;requested=undefined
     if(incoming){
-      const [,link_id,revision,handle]=incoming
+      const [,link_id,revision,assignment,handle]=incoming
       incoming=null
       history.replaceState(null,'','/')
       if(!linked||role!=='member')throw Error('Для связи с задачей войдите с локальным аккаунтом участника.')
+      if(assignment){proposed={link_id,revision:Number(revision),assignment_id:assignment};return}
       if(handle){handoff=handle;pairing=true;return}
       const link=await api('/api/v1/potask','POST',{action:'open',link_id,revision:Number(revision)})
       await open(link.page_id,link.revision);return
@@ -372,6 +376,9 @@
         <button disabled={busy} onclick={()=>run(async()=>{await editor?.beforeLeave();try{await api('/auth/logout','POST')}finally{clear()}})}>Выйти</button></div>
       </header>
       <section>
+        {#if proposed}
+          <AgentReview {api} scope={proposed} close={()=>{proposed=undefined;void run(()=>load())}}/>
+        {/if}
         {#if pairing}
           <Potask {api} {pages} {handoff} close={()=>{pairing=false;handoff=''}}/>
         {/if}

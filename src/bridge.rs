@@ -1,4 +1,5 @@
 //! Local, opt-in T147 bridge. Inbound RPC never issues an outbound RPC.
+pub mod l2;
 mod local;
 mod transport;
 use crate::{
@@ -44,6 +45,8 @@ struct Config {
     project_id: String,
     space_id: String,
     epoch: String,
+    #[serde(default)]
+    l2: bool,
     listen: SocketAddr,
     peer: SocketAddr,
 }
@@ -237,7 +240,11 @@ async fn dispatch(app: Shared, mut frame: Frame) -> Frame {
 }
 fn inbound(db: &Connection, b: &Bridge, op: &str, data: &Value) -> Api<Value> {
     if op == "capabilities" && fields(data, &[]) {
-        return Ok(json!({"operations":["links.list","links.resolve","links.handoff","pinned"]}));
+        let mut operations = vec!["links.list", "links.resolve", "links.handoff", "pinned"];
+        if l2::enabled(db, b)? {
+            operations.push("drafts")
+        }
+        return Ok(json!({"operations":operations}));
     }
     let binding = id(data, "binding_id")?;
     let generation = positive(data, "generation")?;
@@ -261,8 +268,14 @@ fn inbound(db: &Connection, b: &Bridge, op: &str, data: &Value) -> Api<Value> {
         }
         l.view(db, b, &tree, &a, write)
     };
+    let include = data["include_drafts"] == true && b.cfg.l2;
     match op {
-        "links.list" if exact(&[]) || exact(&["cursor"]) => {
+        "links.list"
+            if exact(&[])
+                || exact(&["cursor"])
+                || (include
+                    && (exact(&["include_drafts"]) || exact(&["cursor", "include_drafts"]))) =>
+        {
             let mut items = vec![];
             let mut cursor = data.get("cursor").map(|_| id(data, "cursor")).transpose()?;
             let mut next = Value::Null;
@@ -287,6 +300,10 @@ fn inbound(db: &Connection, b: &Bridge, op: &str, data: &Value) -> Api<Value> {
                     next = json!(token(id(&items[19], "link_id")?));
                     break;
                 }
+                let mut view = view;
+                if include && let Some(meta) = l2::visible(db, b, &a, &row.id, None)? {
+                    view["draft"] = meta
+                }
                 items.push(view)
             }
             if cursor.is_some() {
@@ -295,7 +312,11 @@ fn inbound(db: &Connection, b: &Bridge, op: &str, data: &Value) -> Api<Value> {
             out["items"] = json!(items);
             out["next_cursor"] = next;
         }
-        "links.resolve" if exact(&["link_id", "link_revision", "revision"]) => {
+        "links.resolve"
+            if exact(&["link_id", "link_revision", "revision"])
+                || (b.cfg.l2
+                    && exact(&["link_id", "link_revision", "revision", "assignment_id"])) =>
+        {
             let view = link(false)?;
             let revision = positive(data, "revision")?;
             if data["revision"] != view["revision"] {
@@ -308,6 +329,15 @@ fn inbound(db: &Connection, b: &Bridge, op: &str, data: &Value) -> Api<Value> {
                 "/integrations/potask/links/{}/{revision}",
                 id(data, "link_id")?
             ));
+            if data.get("assignment_id").is_some() {
+                let job = id(data, "assignment_id")?;
+                out["draft"] =
+                    l2::visible(db, b, &a, id(data, "link_id")?, Some(job))?.ok_or(HIDDEN)?;
+                out["path"] = json!(format!(
+                    "{}/drafts/{job}",
+                    out["path"].as_str().ok_or(HIDDEN)?
+                ));
+            }
         }
         "links.handoff" => {
             match data["intent"].as_str() {

@@ -42,7 +42,7 @@ fn ensure_member(db: &Connection, b: &Bridge, a: &Access) -> Api<()> {
     }
     Ok(())
 }
-async fn preview(b: &Bridge, p: &Pair, task: &str, intent: &str) -> Api<Value> {
+pub(super) async fn preview(b: &Bridge, p: &Pair, task: &str, intent: &str) -> Api<Value> {
     let value=b.call("task.preview",json!({"binding_id":p.binding,"generation":p.generation,"task_id":task,"intent":intent})).await?;
     if !fields(
         &value,

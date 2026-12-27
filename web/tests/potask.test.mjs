@@ -6,6 +6,7 @@ import {createServer} from 'node:net'
 import {join,resolve} from 'node:path'
 import {pathToFileURL} from 'node:url'
 import {readFileSync,writeFileSync,mkdirSync,copyFileSync} from 'node:fs'
+import {checkL2} from './l2.mjs'
 import {postgres} from './postgres.mjs'
 import {chromium} from 'playwright-core'
 import {request} from 'node:https'
@@ -21,7 +22,7 @@ async function port(){
   return port
 }
 
-test('T147 · real tracker mTLS, two pairs, handoff retries, pinned and live links, revocation',
+for(const l2 of [false,true])test(l2?'T155 · real tracker SDK, L2 proposal, human review and replay':'T147 · real tracker mTLS, two pairs, handoff retries, pinned and live links, revocation',
   {skip:!process.env.POTASK_LAB,timeout:120000},async()=>{
     const lab=resolve(process.env.POTASK_LAB)
     const previous=process.argv[2]
@@ -47,11 +48,11 @@ test('T147 · real tracker mTLS, two pairs, handoff retries, pinned and live lin
       copyFileSync(join(here,'cert.pem'),join(there,'peer.pem'))
       const listen='127.0.0.1:'+await port(),peer='127.0.0.1:'+await port()
       writeFileSync(join(root,'sharilla.json'),JSON.stringify({
-        version:1,mode:'links',installation_id:'tide',peer_id:'studio',epoch:'one',listen:peer,
+        version:1,mode:l2?'drafts':'links',installation_id:'tide',peer_id:'studio',epoch:'one',listen:peer,
         origin:'https://'+listen,web_origin:'https://studio.invalid',projects:{[p.id]:'main'}
       }))
       writeFileSync(join(here,'bridge.json'),JSON.stringify({
-        installation_id:'studio',peer_id:'tide',project_id:p.id,space_id:'main',epoch:'one',listen,peer
+        installation_id:'studio',peer_id:'tide',project_id:p.id,space_id:'main',epoch:'one',listen,peer,l2
       }))
       await startServer()
       const db=join(temp,'knowledge.db')
@@ -119,7 +120,7 @@ test('T147 · real tracker mTLS, two pairs, handoff retries, pinned and live lin
       }
       try{
         browser=await chromium.launch({channel:'chrome',headless:true})
-        assert.deepEqual((await wire()).data.operations,['links.list','links.resolve','links.handoff','pinned'])
+        assert.deepEqual((await wire()).data.operations,['links.list','links.resolve','links.handoff','pinned',...(l2?['drafts']:[])])
         assert.equal((await wire({version:2})).result,'unsupported_version')
         assert.equal((await wire({space_id:'other'})).result,'unavailable')
         assert.equal(await wire({result:'ok'}),400)
@@ -185,14 +186,30 @@ test('T147 · real tracker mTLS, two pairs, handoff retries, pinned and live lin
         assert.equal((await rpc(b,open)).page_id,doc.id)
         await rpc(b,{...open,revision:2},404)
         await app.stop()
-        if(process.env.PG_BIN){
+        const migrate=async()=>{
+          if(!process.env.PG_BIN)return
           cluster=await postgres(temp)
           execFileSync(binary,['--migrate-to-postgres','--db',db],{
             env:{...process.env,SHARILLA_POSTGRES_URL:cluster.url},windowsHide:true})
         }
+        if(!l2)await migrate()
         app=await launch(cluster??db,'--potask',here)
         a=await login('anna');b=await login('boris')
         assert.equal((await rpc(b,open)).revision,1)
+        if(l2){
+          await admin({action:'account',kind:'member',login:'maria',password})
+          await membership('maria',true)
+          const issuer=await login('maria')
+          await pair({token:owner},issuer,a)
+          await checkL2({lab,tracker,app,base,p,task,links,owner,editor,issuer,reviewer:a,
+            api,doc,path,live,signIn,wire,membership,async restart(){
+              await app.stop()
+              await migrate()
+              app=await launch(cluster??db,'--potask',here)
+              return {app,reviewer:await login('anna'),issuer:await login('maria')}
+            }})
+          return
+        }
         await membership('boris',false)
         await rpc(b,open,404)
         await get(route,viewer.token,{fail:'not_found'})

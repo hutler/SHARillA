@@ -8,11 +8,16 @@ import {execFileSync} from 'node:child_process'
 import {chromium} from 'playwright-core'
 import {launch,keyHeaders} from './service.mjs'
 
-test('PSina · manifest, browser MFA, read-only, global logout and offline owner',{skip:!process.env.PSINA_LAB},async()=>{
+test('PSina · extension manifest',{skip:!process.env.PSINA_LAB},async()=>{
   const lab=resolve(process.env.PSINA_LAB)
   const manifest=fileURLToPath(new URL('../../integrations/psina/manifest.json',import.meta.url))
   const psina=join(lab,'target/debug',process.platform==='win32'?'psina.exe':'psina')
   execFileSync(psina,['extension-check',manifest],{windowsHide:true})
+})
+
+test('PSina · native OIDC, browser MFA, read-only, global logout and offline owner',{skip:!process.env.PSINA_LAB},async()=>{
+  const lab=resolve(process.env.PSINA_LAB)
+  const previous=process.cwd()
   process.chdir(lab)
   const {withAccounts,totp}=await import(pathToFileURL(join(lab,'scripts/account-lab.mjs')))
   let stage='start PSina'
@@ -134,5 +139,5 @@ test('PSina · manifest, browser MFA, read-only, global logout and offline owner
         await app.stop()
       }
     },{oidc:true})
-  }catch{throw Error('PSina test failed at '+stage)}
+  }catch{throw Error('PSina test failed at '+stage)}finally{process.chdir(previous)}
 })

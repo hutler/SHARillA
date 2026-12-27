@@ -122,14 +122,22 @@ impl Connection {
         tokio::spawn(async move {
             let _ = driver.await;
         });
-        let db = Self::Postgres(client);
-        db.execute_batch("SET search_path=public")?;
-        ensure!(
-            db.query_row("SELECT pg_try_advisory_lock(738144031)", &[], |r| r
-                .get::<bool>(0))?,
-            "Another SHARillA process owns the database"
+        // Process exit can precede PostgreSQL noticing the closed socket.
+        // Wait for the session lock, without changing timeouts for later work.
+        let acquire = client.batch_execute(
+            "SET search_path=public;
+             BEGIN;
+             SET LOCAL lock_timeout='2s';
+             SELECT pg_advisory_lock(738144031);
+             COMMIT;",
         );
-        Ok(db)
+        if let Err(error) = Handle::current().block_on(acquire) {
+            if error.code() == Some(&tokio_postgres::error::SqlState::LOCK_NOT_AVAILABLE) {
+                bail!("Another SHARillA process owns the database");
+            }
+            return Err(error.into());
+        }
+        Ok(Self::Postgres(client))
     }
 
     pub fn execute_batch(&self, sql: &str) -> Result<()> {

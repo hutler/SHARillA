@@ -8,7 +8,7 @@ import {spawnSync} from 'node:child_process'
 import {DatabaseSync} from 'node:sqlite'
 import {binary,launch,keyHeaders,owner} from './service.mjs'
 import {chromium} from 'playwright-core'
-import {postgres} from './postgres.mjs'
+import {postgres,removeFixture} from './postgres.mjs'
 
 const pages='/api/v1/pages'
 const secret=randomBytes(20).toString('hex')
@@ -145,7 +145,7 @@ test('M05 · PostgreSQL and migration preserve section IDs',{skip:!process.env.P
     }finally{await app.stop()}
   }finally{
     pg?.stop()
-    await rm(dir,{recursive:true,force:true})
+    await removeFixture(dir)
   }
 })
 

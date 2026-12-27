@@ -6,7 +6,7 @@ import {join} from 'node:path'
 import {mkdtemp,rm,readdir,mkdir,cp,writeFile} from 'node:fs/promises'
 import {randomBytes} from 'node:crypto'
 import {chromium} from 'playwright-core'
-import {postgres} from './postgres.mjs'
+import {postgres,removeFixture} from './postgres.mjs'
 import {binary,launch,keyHeaders,owner} from './service.mjs'
 
 const pages='/api/v1/pages',drafts='/api/v1/drafts'
@@ -46,7 +46,7 @@ async function fixture(fn){
   }finally{
     await stop()
     server?.stop()
-    await rm(dir,{recursive:true,force:true})
+    await removeFixture(dir)
   }
 }
 

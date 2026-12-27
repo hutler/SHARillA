@@ -1,5 +1,9 @@
 import assert from 'node:assert/strict'
 import {test} from 'node:test'
+import {Client} from 'pg'
+import {once} from 'node:events'
+import {connect,createServer} from 'node:net'
+import {setTimeout as delay} from 'node:timers/promises'
 import {spawnSync} from 'node:child_process'
 import {existsSync} from 'node:fs'
 import {copyFile,mkdtemp,rm} from 'node:fs/promises'
@@ -9,7 +13,7 @@ import {DatabaseSync} from 'node:sqlite'
 import {randomBytes} from 'node:crypto'
 import {binary,keyHeaders,launch,owner} from './service.mjs'
 import {chromium} from 'playwright-core'
-import {postgres} from './postgres.mjs'
+import {postgres,removeFixture} from './postgres.mjs'
 
 const pages='/api/v1/pages',admin='/api/v1/admin',tree='/api/v1/tree'
 const password=randomBytes(20).toString('hex')
@@ -151,7 +155,7 @@ test('M04 · PostgreSQL migration, rollback, replay protection and the same acce
     await verify(file,ids)
   }finally{
     pg?.stop()
-    await rm(dir,{recursive:true,force:true})
+    await removeFixture(dir)
   }
 })
 
@@ -178,9 +182,83 @@ test('M04 · fresh PostgreSQL, restart and unavailable server',{skip:!process.en
   }finally{
     await app?.stop()
     pg?.stop()
-    await rm(dir,{recursive:true,force:true})
+    await removeFixture(dir)
   }
 })
+
+test('M04 · PostgreSQL waits for delayed disconnect and rejects a live second owner',
+  {skip:!process.env.PG_BIN,timeout:60000},async()=>{
+    const dir=await mkdtemp(join(tmpdir(),'sharilla-pg-lock-'))
+    let pg,monitor,old,app,forwarded
+    // Keep the database side open when the first service exits. This makes
+    // delayed TCP teardown reproducible without changing any production API.
+    const sockets=new Set()
+    const relay=createServer({allowHalfOpen:true},socket=>{
+      const upstream=connect(Number(new URL(pg.url).port),'127.0.0.1')
+      for(const s of [socket,upstream]){
+        sockets.add(s)
+        s.on('error',()=>s.destroy())
+        s.on('close',()=>sockets.delete(s))
+      }
+      forwarded=upstream
+      socket.pipe(upstream,{end:false})
+      upstream.pipe(socket)
+    })
+    try{
+      pg=await postgres(dir)
+      monitor=new Client({connectionString:pg.url})
+      await monitor.connect()
+      const locks=async()=>(await monitor.query(
+        "SELECT pid,granted FROM pg_locks WHERE locktype='advisory' AND classid=0 AND objid=738144031")).rows
+      relay.listen(0,'127.0.0.1')
+      await once(relay,'listening')
+      const url=new URL(pg.url)
+      url.port=String(relay.address().port)
+      old=await launch({url:url.href})
+      const page=await client(old).create('После запуска','Сохранено')
+      const [holder]=await locks()
+      assert(holder.granted)
+      await old.stop()
+      old=null
+      assert.deepEqual(await locks(),[holder])
+
+      let exited=false
+      const next=launch(pg).then(service=>{app=service}).finally(()=>{exited=true})
+      const wait=async()=>{
+        for(let i=0;i<200&&!exited;i++){
+          const queue=await locks()
+          if(queue.some(row=>!row.granted))return
+          await delay(10)
+        }
+        assert.fail('No waiting PostgreSQL session')
+      }
+      try{await Promise.race([next,wait()])}
+      finally{forwarded.destroy();await next}
+      const [successor]=await locks()
+      assert(successor.granted)
+      assert.notEqual(successor.pid,holder.pid)
+      assert.equal((await monitor.query('SELECT 1 FROM pg_stat_activity WHERE pid=$1',[holder.pid])).rowCount,0)
+      const second=spawnSync(binary,['--postgres'],{cwd:dir,env:{...process.env,
+        SHARILLA_OWNER_KEY:owner,SHARILLA_POSTGRES_URL:pg.url},encoding:'utf8',timeout:10000,windowsHide:true})
+      assert.equal(second.status,1)
+      assert.match(second.stderr,/Another SHARillA process owns the database/)
+      assert.deepEqual(await locks(),[successor])
+      assert.equal((await client(app).req(pages+'/'+page.id)).body,'Сохранено')
+      for(let i=0;i<3;i++){
+        await app.stop()
+        app=await launch(pg)
+        assert.equal((await client(app).req(pages+'/'+page.id)).revision,1)
+      }
+    }finally{
+      await old?.stop()
+      await app?.stop()
+      for(const socket of sockets)socket.destroy()
+      relay.close()
+      await monitor?.end()
+      pg?.stop()
+      await removeFixture(dir)
+    }
+  })
 
 test('M04 · browser clears visible search, suggestions and backlinks after revocation',async()=>{
   const dir=await mkdtemp(join(tmpdir(),'sharilla-ui-'))

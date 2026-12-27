@@ -3,9 +3,9 @@ import {test} from 'node:test'
 import {spawnSync} from 'node:child_process'
 import {tmpdir} from 'node:os'
 import {join} from 'node:path'
-import {mkdtemp,rm,readdir} from 'node:fs/promises'
+import {mkdtemp,readdir} from 'node:fs/promises'
 import {randomBytes} from 'node:crypto'
-import {postgres} from './postgres.mjs'
+import {postgres,removeFixture} from './postgres.mjs'
 import {binary,launch,keyHeaders,owner} from './service.mjs'
 
 const pages='/api/v1/pages',drafts='/api/v1/drafts'
@@ -121,6 +121,6 @@ for(const pg of [false,true])test('M06 · '+(pg?'PostgreSQL migration':'SQLite r
     await verify(server??file,dir,data)
   }finally{
     server?.stop()
-    await rm(dir,{recursive:true,force:true})
+    await removeFixture(dir)
   }
 })

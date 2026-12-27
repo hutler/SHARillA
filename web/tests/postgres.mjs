@@ -3,8 +3,11 @@ import {execFileSync} from 'node:child_process'
 import {createServer} from 'node:net'
 import {randomBytes} from 'node:crypto'
 import {join} from 'node:path'
-import {writeFile} from 'node:fs/promises'
+import {rm,writeFile} from 'node:fs/promises'
 import {once} from 'node:events'
+
+// Windows can keep handles briefly after pg_ctl has reported shutdown.
+export const removeFixture=dir=>rm(dir,{recursive:true,force:true,maxRetries:6,retryDelay:100})
 
 export async function postgres(dir){
   const run=(cmd,...args)=>execFileSync(join(process.env.PG_BIN,cmd+(process.platform==='win32'?'.exe':'')),args,

@@ -143,6 +143,24 @@ for(const web of [false,true])test('PSina · '+(web?'web OIDC':'native OIDC')+',
         const current=await (await fetch(url,{headers:keyHeaders()})).json()
         await create('tree',{action:'policy',id:old.pages[0].id,stamp:current.spaces.find(s=>s.id==='main').stamp,rule:{groups:null,psina:true}})
         assert.equal((await fetch(file,options)).status,200)
+        // Both explicit revoke and global logout enqueue a distinct sid.
+        // Confirm each stage before proceeding, even if the worker is fast.
+        async function delivered(expected){
+          stage='verify '+expected+' signed logout deliveries'
+          for(let i=0;;i++){
+            const {rows}=await db.migrator.query(
+              'SELECT q.attempts, q.ack_at IS NOT NULL AS ack, '+
+              'extract(epoch FROM q.ack_at-q.created_at)*1000 AS ms '+
+              'FROM psina.logout_queue q JOIN psina.oidc_grants g USING(sid) WHERE g.client_id=$1',[client_id])
+            if(rows.length===expected&&rows.every(r=>r.ack)){
+              assert.ok(rows.every(r=>r.attempts===1&&Number(r.ms)<3000))
+              console.log('PSina confirmed %d logout(s), max %d ms',expected,Math.ceil(Math.max(...rows.map(r=>Number(r.ms)))))
+              return
+            }
+            assert(i<35,'No logout acknowledgement')
+            await new Promise(resolve=>setTimeout(resolve,100))
+          }
+        }
         if(web){
           stage='revoke one of two web grants'
           const second=await context.newPage()
@@ -161,6 +179,8 @@ for(const web of [false,true])test('PSina · '+(web?'web OIDC':'native OIDC')+',
           stage='verify one revoked grant'
           const grants=await db.migrator.query('SELECT count(*)::int AS n FROM psina.oidc_grants WHERE revoked_at IS NOT NULL')
           assert.equal(grants.rows[0].n,1)
+          await delivered(1)
+          assert.equal((await fetch(file,options)).status,200)
           await second.close()
         }
         stage='logout'
@@ -168,15 +188,7 @@ for(const web of [false,true])test('PSina · '+(web?'web OIDC':'native OIDC')+',
         page.once('dialog',d=>d.accept())
         await page.locator('#logout-all').click()
         await page.locator('#guest').waitFor()
-        if(web){
-          stage='verify signed backchannel delivery'
-          for(let i=0;;i++){
-            const result=await db.migrator.query('SELECT count(*)::int AS n FROM psina.logout_queue WHERE ack_at IS NOT NULL')
-            if(result.rows[0].n===1)break
-            assert(i<110,'No logout acknowledgement')
-            await new Promise(resolve=>setTimeout(resolve,100))
-          }
-        }
+        if(web)await delivered(2)
         stage='deny old URL'
         assert.equal((await fetch(file,options)).status,401)
         assert.equal((await fetch(url+'/'+old.pages[0].id,{headers:keyHeaders(reader)})).status,401)

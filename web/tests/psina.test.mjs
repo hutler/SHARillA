@@ -183,10 +183,19 @@ for(const web of [false,true])test('PSina · '+(web?'web OIDC':'native OIDC')+',
           assert.equal((await fetch(file,options)).status,200)
           await second.close()
         }
-        stage='logout'
+        stage='load PSina account before global logout'
         await page.goto(base+'/account')
+        // PSina ignores clicks while the initial session request is busy.
+        const logout=page.locator('main:not([aria-busy]) #logout-all')
+        await logout.waitFor()
+        stage='submit global logout'
         page.once('dialog',d=>d.accept())
-        await page.locator('#logout-all').click()
+        const [exit]=await Promise.all([
+          page.waitForResponse(r=>r.url()===base+'/auth/logout-all'&&r.request().method()==='POST'),
+          logout.click()
+        ])
+        assert.equal(exit.status(),200)
+        stage='return to guest after global logout'
         await page.locator('#guest').waitFor()
         if(web)await delivered(2)
         stage='deny old URL'

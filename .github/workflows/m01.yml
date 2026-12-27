@@ -57,7 +57,7 @@ jobs:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
         with:
           repository: hutler/PSina
-          ref: 211ecb301b1826442af7c16cfafc58888646e943
+          ref: ccb3e6372ab0e0a936139588649ee8385984e5bf
           path: psina-lab
           persist-credentials: false
       - name: Build isolated PSina fixture

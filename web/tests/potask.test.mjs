@@ -6,6 +6,7 @@ import {createServer} from 'node:net'
 import {join,resolve} from 'node:path'
 import {pathToFileURL} from 'node:url'
 import {readFileSync,writeFileSync,mkdirSync,copyFileSync} from 'node:fs'
+import {checkA14} from './article-link.mjs'
 import {checkL2} from './l2.mjs'
 import {postgres} from './postgres.mjs'
 import {chromium} from 'playwright-core'
@@ -22,8 +23,13 @@ async function port(){
   return port
 }
 
-for(const l2 of [false,true])test(l2?'T155 · real tracker SDK, L2 proposal, human review and replay':'T147 · real tracker mTLS, two pairs, handoff retries, pinned and live links, revocation',
+for(const scenario of [
+  'T147 · real tracker mTLS, two pairs, handoff retries, pinned and live links, revocation',
+  'T155 · real tracker SDK, L2 proposal, human review and replay',
+  'A14 · link from article, exact current task key, pinned and live, stale review and revocation'
+])test(scenario,
   {skip:!process.env.POTASK_LAB,timeout:120000},async()=>{
+    const l2=scenario.startsWith('T155')
     const lab=resolve(process.env.POTASK_LAB)
     const previous=process.argv[2]
     process.argv[2]=join(lab,'target/debug',process.platform==='win32'?'potask.exe':'potask')
@@ -58,13 +64,13 @@ for(const l2 of [false,true])test(l2?'T155 · real tracker SDK, L2 proposal, hum
       const db=join(temp,'knowledge.db')
       let browser,cluster
       let app=await launch(db,'--potask',here)
-      const api=async(path,key,data,code=200,method=data?'POST':'GET')=>{
-        const res=await fetch(app.url+path,{method,headers:{...keyHeaders(key),'Content-Type':'application/json'},body:data?JSON.stringify(data):undefined})
+      const api=async(path,key,data,code=200,method=data?'POST':'GET',uuid)=>{
+        const res=await fetch(app.url+path,{method,headers:{...keyHeaders(key),...(uuid?{'Idempotency-Key':uuid}:{}),'Content-Type':'application/json'},body:data?JSON.stringify(data):undefined})
         assert.equal(res.status,code,path+' '+(data?.action??''))
         assert.equal(res.headers.get('cache-control'),'no-store')
         if(code===200)return res.json()
       }
-      const rpc=(key,data,status)=>api('/api/v1/potask',key,data,status)
+      const rpc=(key,data,status,uuid)=>api('/api/v1/potask',key,data,status,'POST',uuid)
       const admin=data=>api('/api/v1/admin',adminKey,data,204)
       const password=randomUUID()
       const login=async name=>(await api('/auth/local',null,{login:name,password})).session
@@ -137,7 +143,7 @@ for(const l2 of [false,true])test(l2?'T155 · real tracker SDK, L2 proposal, hum
         const doc=await api('/api/v1/pages',a,{title:'V1',body:'Private v1',base_revision:0})
         const path='/api/v1/pages/'+doc.id
         await api(path,a,{title:'V2',body:'Current',base_revision:1},200,'PUT')
-        await pair(editor,a,b)
+        const editorGeneration=await pair(editor,a,b)
         const generation=await pair(viewer,b,a)
         assert.deepEqual((await get(links,editor.token)).items,[])
         const handoff=async(body)=>{
@@ -147,6 +153,22 @@ for(const l2 of [false,true])test(l2?'T155 · real tracker SDK, L2 proposal, hum
           assert.deepEqual(await call(),result)
           assert.match(result.url,/^https:\/\/studio.invalid\/integrations\/potask\/handoffs\/[\w-]+$/)
           return result.url.split('/').at(-1)
+        }
+        const migrate=async()=>{
+          if(!process.env.PG_BIN)return
+          cluster=await postgres(temp)
+          execFileSync(binary,['--migrate-to-postgres','--db',db],{
+            env:{...process.env,SHARILLA_POSTGRES_URL:cluster.url},windowsHide:true})
+        }
+        if(scenario.startsWith('A14')){
+          await checkA14({tracker,base,p,task,links,owner,editor,viewer,editorGeneration,pairing,pair,
+            a,b,api,rpc,doc,path,signIn,click,membership,handoff,async restart(){
+              await app.stop()
+              await migrate()
+              app=await launch(cluster??db,'--potask',here)
+              return {a:await login('anna'),b:await login('boris')}
+            }})
+          return
         }
         const add=async(mode,rev)=>{
           const handoff_id=await handoff({intent:'link'})
@@ -186,12 +208,6 @@ for(const l2 of [false,true])test(l2?'T155 · real tracker SDK, L2 proposal, hum
         assert.equal((await rpc(b,open)).page_id,doc.id)
         await rpc(b,{...open,revision:2},404)
         await app.stop()
-        const migrate=async()=>{
-          if(!process.env.PG_BIN)return
-          cluster=await postgres(temp)
-          execFileSync(binary,['--migrate-to-postgres','--db',db],{
-            env:{...process.env,SHARILLA_POSTGRES_URL:cluster.url},windowsHide:true})
-        }
         if(!l2)await migrate()
         app=await launch(cluster??db,'--potask',here)
         a=await login('anna');b=await login('boris')

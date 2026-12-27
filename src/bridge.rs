@@ -359,28 +359,32 @@ fn inbound(db: &Connection, b: &Bridge, op: &str, data: &Value) -> Api<Value> {
             let key = Uuid::parse_str(id(data, "idempotency_key")?)
                 .map_err(|_| HIDDEN)?
                 .to_string();
-            let payload = data.to_string();
-            let handle = if let Some((handle, body)) = db.optional(
-                "SELECT id,payload FROM pt_handoffs WHERE scope=? AND retry=?",
-                params![b.scope, key],
-                |r| Ok((r.get::<String>(0)?, r.get::<String>(1)?)),
-            )? {
-                if body != payload {
-                    return Err(CONFLICT.into());
-                }
-                handle
-            } else {
-                let handle = psina::random();
-                db.execute(
-                    "INSERT INTO pt_handoffs(scope,id,retry,payload,until) VALUES(?,?,?,?,?)",
-                    params![b.scope, handle, key, payload, now() + 300],
-                )?;
-                handle
-            };
+            let handle = reserve(db, b, &key, data)?;
             out["handoff_id"] = json!(handle);
             out["path"] = json!(format!("/integrations/potask/handoffs/{handle}"))
         }
         _ => return Err(HIDDEN.into()),
     }
     Ok(out)
+}
+
+fn reserve(db: &Connection, b: &Bridge, key: &str, data: &Value) -> Api<String> {
+    let payload = data.to_string();
+    if let Some((handle, body)) = db.optional(
+        "SELECT id,payload FROM pt_handoffs WHERE scope=? AND retry=?",
+        params![b.scope, key],
+        |r| Ok((r.get::<String>(0)?, r.get::<String>(1)?)),
+    )? {
+        if body != payload {
+            return Err(CONFLICT.into());
+        }
+        Ok(handle)
+    } else {
+        let handle = psina::random();
+        db.execute(
+            "INSERT INTO pt_handoffs(scope,id,retry,payload,until) VALUES(?,?,?,?,?)",
+            params![b.scope, handle, key, payload, now() + 300],
+        )?;
+        Ok(handle)
+    }
 }

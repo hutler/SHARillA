@@ -1,6 +1,7 @@
 //! Browser operations. The user must have a live local session before and
 //! after every remote call. No database lock is held across the network.
 use super::*;
+mod article;
 
 pub(super) struct Review {
     login: String,
@@ -12,6 +13,7 @@ pub(super) struct Review {
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Action {
     Status,
+    FromPage(article::Start),
     Inspect {
         pairing_code: String,
     },
@@ -43,7 +45,21 @@ fn ensure_member(db: &Connection, b: &Bridge, a: &Access) -> Api<()> {
     Ok(())
 }
 pub(super) async fn preview(b: &Bridge, p: &Pair, task: &str, intent: &str) -> Api<Value> {
-    let value=b.call("task.preview",json!({"binding_id":p.binding,"generation":p.generation,"task_id":task,"intent":intent})).await?;
+    let value = fetch_preview(b, p, task, intent).await?;
+    if id(&value, "task_id")? != task {
+        return Err(HIDDEN.into());
+    }
+    Ok(value)
+}
+async fn fetch_preview(b: &Bridge, p: &Pair, task: &str, intent: &str) -> Api<Value> {
+    let value = b
+        .call(
+            "task.preview",
+            json!({
+                "binding_id":p.binding,"generation":p.generation,"task_id":task,"intent":intent
+            }),
+        )
+        .await?;
     if !fields(
         &value,
         &[
@@ -56,13 +72,13 @@ pub(super) async fn preview(b: &Bridge, p: &Pair, task: &str, intent: &str) -> A
             "revision",
         ],
     ) || value["project_id"] != b.cfg.project_id
-        || id(&value, "task_id")? != task
         || !["project_key", "task_key", "title", "status"]
             .iter()
             .all(|k| value[k].is_string())
     {
         return Err(HIDDEN.into());
     }
+    id(&value, "task_id")?;
     positive(&value, "revision")?;
     Ok(value)
 }
@@ -84,6 +100,7 @@ pub async fn local(State(app): Ctx, h: HeaderMap, Json(action): Json<Action>) ->
         })
         .await?;
     let result = match action {
+        Action::FromPage(start) => start.begin(app, &h, b, p.ok_or(HIDDEN)?).await?,
         Action::Status => {
             json!({"tracker":b.cfg.peer_id,"project_id":b.cfg.project_id,"space_id":b.cfg.space_id,
             "login":login,"remote":p.as_ref().map(|p|&p.remote),"expires_at":p.as_ref().map(|p|p.expires)})
@@ -241,7 +258,7 @@ fn context(
     }
     let (data, decision): (String, Option<String>) = db
         .optional(
-            "SELECT payload,decision FROM pt_handoffs WHERE id=? AND scope=? AND until>unixepoch()",
+            "SELECT payload,decision FROM pt_handoffs WHERE id=? AND scope=? AND (until>unixepoch() OR decision IS NOT NULL AND until+86400>unixepoch())",
             params![key, b.scope],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )?
@@ -249,6 +266,9 @@ fn context(
     let payload: Value = serde_json::from_str(&data).map_err(|_| OFF)?;
     if payload["binding_id"] != p.binding || payload["generation"] != p.generation {
         return Err(HIDDEN.into());
+    }
+    if let Some(source) = payload.get("article") {
+        article::verify(db, b, a, source, decision.is_none())?;
     }
     Ok((payload, decision))
 }
@@ -269,7 +289,12 @@ async fn handoff(
         .await?;
     let task = id(&payload, "task_id")?.to_owned();
     let preview = preview(&b, &p, &task, "manage").await?;
-    if preview["revision"] != payload["task_revision"] {
+    if preview["revision"] != payload["task_revision"]
+        || payload.get("article").is_some_and(|source| {
+            source["key_hash"]
+                != article::key_hash(preview["task_key"].as_str().unwrap_or_default())
+        })
+    {
         return Err(CONFLICT.into());
     }
     let change = Decision {
@@ -316,6 +341,11 @@ impl Decision {
                 return Err(CONFLICT.into());
             }
             return Ok(record["result"].clone());
+        }
+        if let (Some(source), Some(request)) = (data.get("article"), input.as_ref())
+            && source["input"] != *request
+        {
+            return Err(CONFLICT.into());
         }
         let unlink = data["intent"] == "unlink";
         let target = if unlink {
@@ -365,11 +395,21 @@ impl Decision {
                 return Err(CONFLICT.into());
             }
             let key = psina::random();
-            let n=db.execute("INSERT INTO pt_links(scope,id,task,page,pinned,removed) VALUES(?,?,?,?,?,0) ON CONFLICT DO NOTHING",params![b.scope,key,task,page,pinned])?;
-            if n == 0 {
-                return Err(CONFLICT.into());
-            }
-            access::audit(db, &a.login, "potask.link", page, &key)?;
+            let inserted = db.execute(
+                "INSERT INTO pt_links(scope,id,task,page,pinned,removed) VALUES(?,?,?,?,?,0)
+                 ON CONFLICT DO NOTHING",
+                params![b.scope, key, task, page, pinned],
+            )?;
+            let key = if inserted == 0 {
+                // A separate confirmation from either UI may name the same active link.
+                db.optional(
+                    "SELECT id FROM pt_links WHERE scope=? AND task=? AND page=? AND pinned=? AND removed=0",
+                    params![b.scope,task,page,pinned], |r|r.get::<String>(0),
+                )?.ok_or(CONFLICT)?
+            } else {
+                access::audit(db, &a.login, "potask.link", page, &key)?;
+                key
+            };
             (
                 page.to_owned(),
                 json!({"link_id":key,"link_revision":1,"revision":revision}),

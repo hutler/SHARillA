@@ -1,6 +1,7 @@
 <script lang="ts">
   import {onMount,tick} from 'svelte'
   import AgentReview from './AgentReview.svelte'
+  import TaskLink from './TaskLink.svelte'
   import Potask from './Potask.svelte'
   import Cards from './Cards.svelte'
   import Attachments from './Attachments.svelte'
@@ -16,6 +17,7 @@
   import Difference from './Difference.svelte'
   import Outline from './Outline.svelte'
   let linked=$state(false), pairing=$state(false), handoff=$state('')
+  let origin=$state<{id:string,title:string,revision:number,base:number,space:string}>()
   let proposed=$state<{link_id:string,revision:number,assignment_id:string}>()
   let incoming=location.pathname.match(/^\/integrations\/potask\/(?:links\/([\w-]{1,128})\/([1-9]\d*)(?:\/drafts\/([\w-]{1,128}))?|handoffs\/([\w-]{1,128}))$/)
   let cards=$state(false),section=$state<Section>(),baseline=$state<Page|null>(null)
@@ -54,7 +56,7 @@
   const endpoint='/api/v1/pages'
 
   function clear(){
-    pairing=false;handoff='';incoming=null;proposed=undefined
+    pairing=false;handoff='';incoming=null;proposed=undefined;origin=undefined
     baseline=null;section=undefined;working=null;drafts=false;copied=''
     role='';display='';full=false;canHistory=false;panel=false;versions=[];historyOpen=false;login='';diagnostics=null
     selected='';lib=null;mode=null;parent='';collapsed=[];requested=undefined;history.replaceState(null,'','/')
@@ -69,7 +71,11 @@
       ...(data?{'Content-Type':file?data.type:'application/json'}:{})},body:file?data:data?JSON.stringify(data):undefined})
     signal?.throwIfAborted()
     if(res.status===401){clear();throw Error('Доступ закрыт. Проверьте данные для входа.')}
-    if(!res.ok&&path==='/api/v1/potask')throw Error(res.status===409?'Версия или связь изменилась. Обновите задачу.':'Связь с задачей недоступна. Проверьте согласие и права в обеих системах.')
+    if(!res.ok&&path==='/api/v1/potask'){
+      const message=res.status===409?'Версия или связь изменилась. Обновите страницу и задачу.':
+        'Задача недоступна. Проверьте текущий ключ, сопряжение и права в обеих системах.'
+      throw Object.assign(Error(message),{status:res.status})
+    }
     if(res.status===409&&path.startsWith('/api/v1/drafts'))throw Object.assign(Error(path.endsWith('/publish')?'Публикация или черновик изменились. Проверьте версии перед сохранением.':'Черновик изменён в другой вкладке. Скопируйте текст и откройте его заново.'),{status:409})
     if(res.status===400&&path.endsWith('/publish'))throw Error('Проверьте название и границы раздела.')
     if(res.status===409&&path==='/api/v1/tree')throw Error('Название уже занято или настройки изменились. Закройте форму и обновите список.')
@@ -166,6 +172,7 @@
       const changed=here?.stamp!==space?.stamp
       const moved=found&&found.space_id!==selected
       showList(data)
+      if(origin&&(!found?.write||found.id!==origin.id||found.space_id!==origin.space))origin=undefined
       if(lost||lostWrite||moved||(changed&&mode)){
         working=null;search='';parent='';mode=null
         await open();error='Доступ или расположение страницы изменились.'
@@ -376,6 +383,9 @@
         <button disabled={busy} onclick={()=>run(async()=>{await editor?.beforeLeave();try{await api('/auth/logout','POST')}finally{clear()}})}>Выйти</button></div>
       </header>
       <section>
+        {#if origin}
+          <TaskLink {api} article={origin} close={()=>{origin=undefined}}/>
+        {/if}
         {#if proposed}
           <AgentReview {api} scope={proposed} close={()=>{proposed=undefined;void run(()=>load())}}/>
         {/if}
@@ -422,6 +432,12 @@
           {/if}
           <div class="page-actions">
             <button disabled={busy} onclick={()=>run(copyLink)}>{copied==='link'?'Ссылка скопирована':historyOpen?'Ссылка на ревизию':'Скопировать Markdown-ссылку'}</button>
+            {#if linked&&role==='member'&&item?.write}
+              <button disabled={busy} onclick={()=>{
+                if(page&&item)origin={id:page.id,title:page.title,revision:page.revision,
+                  base:historyOpen?item.revision:page.revision,space:item.space_id}
+              }}>Связать с задачей</button>
+            {/if}
             {#if historyOpen}
               {#if page.revision!==item?.revision}
                 <button disabled={busy} onclick={()=>run(compare)}>Сравнить с текущей</button>

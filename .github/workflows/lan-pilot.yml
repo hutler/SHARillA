@@ -1,0 +1,47 @@
+name: SHARillA LAN on Ubuntu 24.04
+on:
+  push:
+    branches: [pilot/ubuntu-lan-a59-4, main]
+    paths: ['deploy/ubuntu/six/**', '.github/workflows/lan-pilot.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  lan:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 18
+    env:
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_INCREMENTAL: '0'
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+        with:
+          repository: hutler/PSina
+          ref: ccb3e6372ab0e0a936139588649ee8385984e5bf
+          path: psina-lab
+          persist-credentials: false
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      - name: Check published server and exercise client probe
+        working-directory: deploy/ubuntu/six
+        run: |
+          set -euo pipefail
+          sha256sum -c SHA256SUMS
+          name=SHARillA-LAN-Ubuntu-24.04-x64
+          curl --retry 3 -fsSL "https://github.com/hutler/SHARillA/releases/download/v0.8.0/$name.tar.gz" -o "$RUNNER_TEMP/$name.tar.gz"
+          python3 -I -B smoke.py "$RUNNER_TEMP"
+          tar -xzf "$RUNNER_TEMP/$name.tar.gz" -C "$RUNNER_TEMP"
+      - name: Build approved PSina with disposable PostgreSQL
+        working-directory: psina-lab
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = ccb3e6372ab0e0a936139588649ee8385984e5bf
+          npm ci --no-audit --no-fund --ignore-scripts
+          cargo build --locked --quiet --example lab-cert --bin psina
+      - name: Test stock systemd unit, remote probe, MFA, revocation and rollback
+        run: bash deploy/ubuntu/six/verify.sh

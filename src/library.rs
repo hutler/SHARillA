@@ -197,6 +197,14 @@ impl Tree {
     fn page_scope(&self, id: &str) -> Api<Scope<'_>> {
         self.scope(&self.nodes.get(id).ok_or(MISSING)?.space, Some(id))
     }
+    pub fn in_space(&self, id: &str, space: &str) -> bool {
+        self.nodes.get(id).is_some_and(|node| node.space == space)
+    }
+    pub fn can_enter(&self, a: &Access, space: &str) -> bool {
+        self.spaces
+            .get(space)
+            .is_some_and(|s| s.level(a, &s.policy) >= Level::Read)
+    }
     pub fn active(&self, id: &str) -> bool {
         self.page_scope(id).is_ok_and(|s| !s.archived)
     }

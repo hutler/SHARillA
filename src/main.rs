@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 mod access;
+mod bridge;
 mod db;
 mod document;
 mod drafts;
@@ -61,6 +62,9 @@ struct Options {
     /// Verify the local files in an offline restored database and exit.
     #[arg(long,conflicts_with_all=["migrate_to_postgres","generate_key"])]
     verify_files: bool,
+    /// Dedicated local POTaskUHA mTLS endpoint, disabled by default.
+    #[arg(long)]
+    potask: Option<std::path::PathBuf>,
 }
 
 struct App {
@@ -72,6 +76,7 @@ struct App {
     files: std::path::PathBuf,
     policy: images::Policy,
     extensions: extensions::Registry,
+    bridge: Option<Arc<bridge::Bridge>>,
 }
 type Shared = Arc<App>;
 #[derive(Debug)]
@@ -452,7 +457,14 @@ async fn main() -> Result<()> {
         access::dummy().map_err(|_| anyhow::anyhow!("Cannot initialise password hashing"))?;
     let enabled = provider.is_some();
     let page_cards = !o.no_page_cards;
+    let bridge = o
+        .potask
+        .map(bridge::Bridge::load)
+        .transpose()?
+        .map(Arc::new);
+    let linked = bridge.is_some();
     let state = Arc::new(App {
+        bridge,
         page_cards,
         store: Mutex::new(db),
         extensions: Default::default(),
@@ -466,10 +478,16 @@ async fn main() -> Result<()> {
         dummy,
         provider,
     });
+    if let Some(b) = &state.bridge {
+        b.listen(state.clone()).await?;
+    }
     let index = || async { Html(include_str!("../web/dist/index.html")) };
     let app = Router::new()
         .route("/", get(index))
         .route("/callback", get(index))
+        .route("/integrations/potask/links/{key}/{rev}", get(index))
+        .route("/integrations/potask/handoffs/{key}", get(index))
+        .route("/api/v1/potask", post(bridge::local))
         .route(
             "/pdf.mjs",
             get(|| async {
@@ -509,7 +527,7 @@ async fn main() -> Result<()> {
         .route(
             "/healthz",
             get(move || async move {
-                Json(json!({"ready":true,"psina":enabled,"page_cards":page_cards}))
+                Json(json!({"ready":true,"psina":enabled,"page_cards":page_cards,"potask":linked}))
             }),
         )
         .route("/api/v1/drafts", get(drafts::list).post(drafts::create))

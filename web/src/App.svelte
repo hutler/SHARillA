@@ -1,5 +1,6 @@
 <script lang="ts">
   import {onMount,tick} from 'svelte'
+  import Potask from './Potask.svelte'
   import Cards from './Cards.svelte'
   import Attachments from './Attachments.svelte'
   import Editor from './Editor.svelte'
@@ -13,6 +14,8 @@
   import type {Section} from './library'
   import Difference from './Difference.svelte'
   import Outline from './Outline.svelte'
+  let linked=$state(false), pairing=$state(false), handoff=$state('')
+  let incoming=location.pathname.match(/^\/integrations\/potask\/(?:links\/([\w-]{1,128})\/([1-9]\d*)|handoffs\/([\w-]{1,128}))$/)
   let cards=$state(false),section=$state<Section>(),baseline=$state<Page|null>(null)
   let compareStamp=$state('')
   import type {Library,Entry,Page,Mode} from './library'
@@ -49,6 +52,7 @@
   const endpoint='/api/v1/pages'
 
   function clear(){
+    pairing=false;handoff='';incoming=null
     baseline=null;section=undefined;working=null;drafts=false;copied=''
     role='';display='';full=false;canHistory=false;panel=false;versions=[];historyOpen=false;login='';diagnostics=null
     selected='';lib=null;mode=null;parent='';collapsed=[];requested=undefined;history.replaceState(null,'','/')
@@ -62,6 +66,7 @@
       ...(data?{'Content-Type':file?data.type:'application/json'}:{})},body:file?data:data?JSON.stringify(data):undefined})
     signal?.throwIfAborted()
     if(res.status===401){clear();throw Error('Доступ закрыт. Проверьте данные для входа.')}
+    if(!res.ok&&path==='/api/v1/potask')throw Error(res.status===409?'Версия или связь изменилась. Обновите задачу.':'Связь с задачей недоступна. Проверьте согласие и права в обеих системах.')
     if(res.status===409&&path.startsWith('/api/v1/drafts'))throw Object.assign(Error(path.endsWith('/publish')?'Публикация или черновик изменились. Проверьте версии перед сохранением.':'Черновик изменён в другой вкладке. Скопируйте текст и откройте его заново.'),{status:409})
     if(res.status===400&&path.endsWith('/publish'))throw Error('Проверьте название и границы раздела.')
     if(res.status===409&&path==='/api/v1/tree')throw Error('Название уже занято или настройки изменились. Закройте форму и обновите список.')
@@ -120,6 +125,15 @@
   async function load(id?:string){
     showList(await api(endpoint))
     const wanted=requested;requested=undefined
+    if(incoming){
+      const [,link_id,revision,handle]=incoming
+      incoming=null
+      history.replaceState(null,'','/')
+      if(!linked||role!=='member')throw Error('Для связи с задачей войдите с локальным аккаунтом участника.')
+      if(handle){handoff=handle;pairing=true;return}
+      const link=await api('/api/v1/potask','POST',{action:'open',link_id,revision:Number(revision)})
+      await open(link.page_id,link.revision);return
+    }
     if(role==='operator')diagnostics=await api('/api/v1/diagnostics')
     const route=parseAddress(wanted??'')
     if(route){await open(route.id,route.revision,route.section);return}
@@ -207,7 +221,7 @@
     const params=new URLSearchParams(location.search)
     if(callback)history.replaceState(null,'','/')
     const health=await api('/healthz')
-    enabled=health.psina;cards=health.page_cards
+    enabled=health.psina;cards=health.page_cards;linked=health.potask
     if(callback){
       requested=sessionStorage.getItem('requested')??undefined
       sessionStorage.removeItem('requested')
@@ -343,6 +357,9 @@
       {#if role==='owner'||role==='member'}
         <button class:current={drafts} disabled={busy||edit} onclick={()=>run(async()=>{showList(await api(endpoint));panel=false;mode=null;drafts=true})}>Мои черновики</button>
       {/if}
+      {#if linked&&role==='member'}
+        <button disabled={busy||edit} onclick={()=>{handoff='';pairing=true}}>POTaskUHA</button>
+      {/if}
       {#if lib?.archived.length}
         <button class="textAction" disabled={busy||edit} onclick={()=>run(()=>settings('archive'))}>Архив · {lib.archived.length}</button>
       {/if}
@@ -355,6 +372,9 @@
         <button disabled={busy} onclick={()=>run(async()=>{await editor?.beforeLeave();try{await api('/auth/logout','POST')}finally{clear()}})}>Выйти</button></div>
       </header>
       <section>
+        {#if pairing}
+          <Potask {api} {pages} {handoff} close={()=>{pairing=false;handoff=''}}/>
+        {/if}
         {#if error}<p role="alert">{error}</p>{/if}
         {#if role==='operator'&&diagnostics}
           <p class="diagnostics">Служба работает · SHARillA {diagnostics.version} · {diagnostics.postgres?'PostgreSQL '+diagnostics.postgres:'SQLite '+diagnostics.sqlite} · PSina {diagnostics.psina?'настроена':'отключена'}</p>

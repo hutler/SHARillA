@@ -16,7 +16,9 @@ SHARillA связывает объект со своей записью уста
 
 [OIDC](https://github.com/hutler/PSina/blob/c49e7d6/docs/OIDC.md) · [Установки](https://github.com/hutler/PSina/blob/c49e7d6/docs/EXTENSIONS-TRUST.md) · [Рабочий стол](https://github.com/hutler/PSina/blob/c49e7d6/docs/WORKSPACE.md) · [Лента](https://github.com/hutler/PSina/blob/c49e7d6/docs/ACTIVITY.md) · [Файлы](https://github.com/hutler/PSina/blob/c49e7d6/docs/FILES-IDENTITY.md)
 
-## POTaskUHA · 1.0.0-rc.3, 1722ef2
+## POTaskUHA · 1.0.0-rc.3, ba5b423
+
+В M08 реализован [мост T147](POTASK.md) для сопряжения и ссылок. Служебный канал использует mTLS. Прямые API ниже описывают интерфейсы клиентов трекера.
 
 Ключ связи — установка, `project_id` и `task_id`. Для отображения подходят `project_key` и `task_key`. При открытии задачи и применении предложения адаптер использует полномочия пользователя POTaskUHA и проверяет `GET /api/v1/whoami`, `GET /api/v1/capabilities?project_id=…` и `GET /api/v1/projects/{project_id}/tasks/{task_id}`.
 

@@ -91,6 +91,24 @@ impl Identity {
     }
 }
 
+// Bridge identity is resolved from the local pairing, never from a caller-supplied login.
+pub fn member(db: &Connection, login: &str) -> Api<Access> {
+    if !db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM accounts WHERE login=? AND enabled=1 AND kind='member')",
+        params![login],
+        |r| r.get::<bool>(0),
+    )? {
+        return Err(MISSING);
+    }
+    let teams:BTreeMap<String,bool>=db.collect("SELECT t.name,t.permission='editor' FROM memberships m JOIN teams t ON t.name=m.team WHERE m.login=?",params![login],|r|Ok((r.get(0)?,r.get(1)?)))?;
+    Ok(Access {
+        login: login.to_owned(),
+        role: "member",
+        teams,
+        limited: HashSet::new(),
+    })
+}
+
 fn fingerprint(token: &str) -> Vec<u8> {
     Sha256::digest(token.as_bytes()).to_vec()
 }

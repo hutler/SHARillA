@@ -2,6 +2,7 @@
 //! one proposal. Only an independently paired human can take a decision.
 use super::*;
 use axum::extract::Path;
+use std::sync::atomic::Ordering;
 
 pub const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS pt_stop(id TEXT PRIMARY KEY);
@@ -390,6 +391,8 @@ pub async fn human(State(app): Ctx, h: HeaderMap, Json(action): Json<Human>) -> 
                         &[],
                     )?;
                     db.execute("UPDATE pt_l2 SET revoked=1 WHERE revoked=0", &[])?;
+                    // Serialized with both grant checks by the application's DB lock.
+                    b.l2_stops.fetch_add(1, Ordering::SeqCst);
                 }
                 access::audit(
                     db,
@@ -424,7 +427,7 @@ pub async fn human(State(app): Ctx, h: HeaderMap, Json(action): Json<Human>) -> 
                 return Err(BAD.into());
             }
             let prior = b.clone();
-            let (g, p) = app
+            let (g, p, stops) = app
                 .clone()
                 .authorized(&h, move |db, a| {
                     if !enabled(db, &prior)? || a.role != "member" {
@@ -443,7 +446,7 @@ pub async fn human(State(app): Ctx, h: HeaderMap, Json(action): Json<Human>) -> 
                         decision: None,
                     };
                     g.owner(db, &prior, true)?;
-                    Ok((g, p))
+                    Ok((g, p, prior.l2_stops.load(Ordering::SeqCst)))
                 })
                 .await?;
             let task = local::preview(&b, &p, &g.basis.task_id, "manage").await?;
@@ -451,7 +454,11 @@ pub async fn human(State(app): Ctx, h: HeaderMap, Json(action): Json<Human>) -> 
                 return Err(CONFLICT.into());
             }
             app.authorized(&h, move |db, a| {
-                if !enabled(db, &b)? || a.login != g.login || p != g.owner(db, &b, true)? {
+                if stops != b.l2_stops.load(Ordering::SeqCst)
+                    || !enabled(db, &b)?
+                    || a.login != g.login
+                    || p != g.owner(db, &b, true)?
+                {
                     return Err(HIDDEN.into());
                 }
                 let token = format!("l2.{}", psina::random());

@@ -3,10 +3,11 @@ import {randomUUID} from 'node:crypto'
 import {DatabaseSync} from 'node:sqlite'
 import {join} from 'node:path'
 import {pathToFileURL} from 'node:url'
+import {checkStops} from './l2-stop.mjs'
 import {keyHeaders,owner as adminKey} from './service.mjs'
 
 export async function checkL2({lab,tracker,app,base,p,task,links,owner,editor,issuer,reviewer,
-  api,doc,path,live,signIn,wire,membership,restart}){
+  api,doc,path,live,signIn,wire,membership,restart,gate,login}){
   const {createTracker,runKnowledgeAgent}=await import(pathToFileURL(join(lab,'sdk/examples/knowledge-agent/index.mjs')))
   const {post,get}=tracker
   const scopes=['task.context','assignment.list','assignment.claim','assignment.renew','assignment.submit','knowledge.attest']
@@ -22,6 +23,15 @@ export async function checkL2({lab,tracker,app,base,p,task,links,owner,editor,is
   }
   const link_id=live.link_id
   const metadata=async()=>(await get(links,editor.token)).items.find(v=>v.link_id===link_id).draft
+  if(gate){
+    await checkStops({gate,send,tracker,base,p,task,links,owner,editor,issuer,reviewer,login,worker,
+      doc,path,link_id,api,wire,metadata,async restart(){
+        const resumed=await restart()
+        app=resumed.app
+        return resumed
+      }})
+    return
+  }
   // Advance only a lease in the stopped, disposable tracker fixture.
   async function expire(assignment){
     assert.equal(tracker.root,join(tracker.temp,'server'))

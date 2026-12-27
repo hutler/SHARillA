@@ -90,6 +90,8 @@ pub struct Bridge {
     cfg: Config,
     scope: String,
     channel: transport::Channel,
+    // Only in-flight grants need a fence. Existing grants are revoked in storage.
+    l2_stops: std::sync::atomic::AtomicU64,
     pending: Mutex<HashMap<String, local::Review>>,
 }
 impl Bridge {
@@ -106,6 +108,7 @@ impl Bridge {
             cfg,
             channel,
             scope: format!("{:x}", hash.finalize()),
+            l2_stops: Default::default(),
             pending: Mutex::default(),
         }
     }

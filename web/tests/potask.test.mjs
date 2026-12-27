@@ -6,6 +6,7 @@ import {createServer} from 'node:net'
 import {join,resolve} from 'node:path'
 import {pathToFileURL} from 'node:url'
 import {readFileSync,writeFileSync,mkdirSync,copyFileSync} from 'node:fs'
+import {pauseBridge} from './l2-stop.mjs'
 import {checkA14} from './article-link.mjs'
 import {checkL2} from './l2.mjs'
 import {postgres} from './postgres.mjs'
@@ -25,11 +26,13 @@ async function port(){
 
 for(const scenario of [
   'T147 · real tracker mTLS, two pairs, handoff retries, pinned and live links, revocation',
+  'L2 · stop and revoke during live calls, separate reviewer, persistent disable',
   'T155 · real tracker SDK, L2 proposal, human review and replay',
   'A14 · link from article, exact current task key, pinned and live, stale review and revocation'
 ])test(scenario,
-  {skip:!process.env.POTASK_LAB,timeout:120000},async()=>{
-    const l2=scenario.startsWith('T155')
+  {skip:!process.env.POTASK_LAB,timeout:120000},async t=>{
+    const stop=scenario.startsWith('L2')
+    const l2=stop||scenario.startsWith('T155')
     const lab=resolve(process.env.POTASK_LAB)
     const previous=process.argv[2]
     process.argv[2]=join(lab,'target/debug',process.platform==='win32'?'potask.exe':'potask')
@@ -57,8 +60,9 @@ for(const scenario of [
         version:1,mode:l2?'drafts':'links',installation_id:'tide',peer_id:'studio',epoch:'one',listen:peer,
         origin:'https://'+listen,web_origin:'https://studio.invalid',projects:{[p.id]:'main'}
       }))
+      const gate=stop?await pauseBridge(t,peer):null
       writeFileSync(join(here,'bridge.json'),JSON.stringify({
-        installation_id:'studio',peer_id:'tide',project_id:p.id,space_id:'main',epoch:'one',listen,peer,l2
+        installation_id:'studio',peer_id:'tide',project_id:p.id,space_id:'main',epoch:'one',listen,peer:gate?.address??peer,l2
       }))
       await startServer()
       const db=join(temp,'knowledge.db')
@@ -218,7 +222,7 @@ for(const scenario of [
           const issuer=await login('maria')
           await pair({token:owner},issuer,a)
           await checkL2({lab,tracker,app,base,p,task,links,owner,editor,issuer,reviewer:a,
-            api,doc,path,live,signIn,wire,membership,async restart(){
+            api,doc,path,live,signIn,wire,membership,gate,login,async restart(){
               await app.stop()
               await migrate()
               app=await launch(cluster??db,'--potask',here)
